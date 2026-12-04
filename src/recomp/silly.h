@@ -8,7 +8,7 @@ namespace recomp::silly {
 void drawLuigiOptions();
 // Guest thread, GXInitTexObj: a recoloured host copy of the texture at `image` when it is one of
 // Luigi's clothing or Poltergust textures and a colour option is on; nullptr otherwise.
-const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat);
+const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat, bool remote = false);
 
 // Shared joint hook (guest thread). silly.cpp owns the one handler of fn_80058850, which builds an
 // S3D model's skinning matrices from its joint matrices; other modules change joints through it.

@@ -29,6 +29,7 @@
 // shading stays and white (the "L", the stitching) or grey parts are untouched. Aurora caches
 // textures by content, so a new colour is a new texture and the old one simply goes unused.
 #include "recomp/silly.h"
+#include "recomp/online.h"
 
 #include "port/settings.h"
 #include "recomp/frame.h"
@@ -723,8 +724,8 @@ HLE(fn_80058850) {
     callOriginal(c, "fn_80058850");
 }
 
-const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat) {
-    if (!colorsActive() || viewer::isOpen()) return nullptr;
+const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat, bool remote) {
+    if ((!remote && !colorsActive()) || viewer::isOpen()) return nullptr;
     u8 mdlFmt;
     if (gxFormat == 0xE) mdlFmt = 10;       // GX_TF_CMPR
     else if (gxFormat == 0x4) mdlFmt = 7;   // GX_TF_RGB565
@@ -750,7 +751,14 @@ const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat) {
     }
     const int known = it->second.known;
     if (known < 0) return nullptr;
-    const auto& s = cfg();
+    auto s = cfg();
+    if (remote) {
+        for (auto& on : s.colorOn) on = false;
+        for (int piece : {port::kSillyHat,port::kSillyShirt}) {
+            s.colorOn[piece] = online::remoteColor() <= 0xffffff;
+            s.colorRgb[piece] = online::remoteColor();
+        }
+    }
     // Key: the colours of the pieces this texture can hold.
     u64 key = 0;
     for (int p = 0; p < port::kSillyPieceCount; p++) {
@@ -855,6 +863,17 @@ void drawLuigiOptions() {
     }
 
     ImGui::SeparatorText("Luigi's clothes");
+    if (online::enabled()) {
+        const auto oldColor = s.colorRgb[port::kSillyHat];
+        const bool changed = pieceRow("Cap and shirt", port::kSillyHat, kClothPresets, int(std::size(kClothPresets)),
+                                      "Changes the green fabric of Luigi's cap and shirt together.");
+        if (changed || oldColor != s.colorRgb[port::kSillyHat]) {
+            s.colorOn[port::kSillyShirt] = s.colorOn[port::kSillyHat];
+            s.colorRgb[port::kSillyShirt] = s.colorRgb[port::kSillyHat];
+        }
+        if (save || changed) port::saveSettings();
+        return;
+    }
     ImGui::TextUnformatted("Outfit:");
     for (const Outfit& o : kOutfits) {
         ImGui::SameLine();

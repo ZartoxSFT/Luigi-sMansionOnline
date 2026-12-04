@@ -1,0 +1,531 @@
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
+#include "recomp/online.h"
+#include "recomp/online_interp.h"
+#include "recomp/guest_util.h"
+
+#include "port/settings.h"
+#include "recomp/coop.h"
+#include "recomp/version.h"
+#include "recomp/widescreen.h"
+#include <dolphin/pad.h>
+#include <imgui.h>
+#include <algorithm>
+#include <mutex>
+#include <array>
+#include <map>
+#include <cstring>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <string_view>
+
+namespace recomp {
+void log(const char* fmt, ...);
+}
+
+namespace recomp::mirror {
+void drawOnlineGuide(Ctx& c, const char* hook);
+}
+
+namespace recomp::online {
+
+namespace {
+bool relay() {
+    static const char* server = std::getenv("LM_ONLINE_SERVER");
+    return server && *server;
+}
+PADStatus localPad{}, remotePad{};
+bool livePeer = false;
+u32 peerColor = 0x1000000; // original texture
+struct Marker {
+    char name[17]{};
+    float dx{}, dz{}, height{}, x{}, y{};
+    bool onScreen{}, active{}, onGuide{};
+    float guideX{}, guideY{};
+    std::array<float, 3> world{};
+    std::chrono::steady_clock::time_point guideTime{};
+    u32 rgb{};
+    std::chrono::steady_clock::time_point time{};
+};
+Marker marker;
+std::mutex markerMutex;
+bool insideGuideDraw = false;
+#ifdef _WIN32
+void refreshGuidePeer();
+#endif
+}
+namespace {
+struct SharedGhost {
+    u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
+    bool captured{}, acknowledged{}, pendingFinish{};
+    std::array<u32,3> position{};
+};
+std::map<u32, SharedGhost> ghosts; // Local pool record to stable map placement.
+
+bool bindGhostActor(SharedGhost& ghost, u32 thought) {
+    if (!gu::inMem1(thought)) return false;
+    const u32 actor = rd32(thought + 0x808);
+    if (!gu::inMem1(actor) || rd32(actor + 0x3c) != ghost.type) return false;
+    ghost.actor = actor;
+    ghost.thought = thought;
+    ghost.room = rd8(actor + 0xb4);
+    return true;
+}
+}
+
+int smallGhostCount() {
+    static const int count = [] {
+        const char* value = std::getenv("LM_SMALL_GHOST_COUNT");
+        return value ? std::clamp(std::atoi(value), 1, 3) : 1;
+    }();
+    return enabled() ? count : 1;
+}
+
+void resetGhosts() { ghosts.clear(); }
+
+void ghostPlaced(u32 pool, u32 type, u32 row) {
+    if (!relay()) return;
+    ghosts.erase(pool); // The game recycles pool records.
+    if (type >= 0x29c8 / 0x1c) return;
+    const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
+    if (!gu::inMem1(name)) return;
+    const std::string_view species(gstr(name));
+    if (species != "yapoo1" && species != "topoo1") return;
+    static const bool trace = std::getenv("LM_ONLINE_TRACE_GHOSTS") != nullptr;
+    if (trace) log("[online] ghost placement %s: pool %08x, row %u", gstr(name), pool, row);
+    if (row >= 65536) return;
+    auto& ghost = ghosts.emplace(pool, SharedGhost{type, row}).first->second;
+    // Factory setup can already have emitted the initial EnThought messages
+    // before returning this pool record.
+    bindGhostActor(ghost, rd32(pool));
+}
+
+void ghostEvent(u32 thought, u32 message) {
+    if (!gu::inMem1(thought)) return;
+    auto it = ghosts.find(rd32(thought + 0x80c));
+    if (it == ghosts.end()) return;
+    auto& ghost = it->second;
+    if (!bindGhostActor(ghost, thought)) return;
+    // EnThought message 3 finishes the capture and releases the encounter
+    // bookkeeping. Message 4 can arrive during the suction sequence.
+    if (message == 3) {
+        ghost.hp = 0;
+        ghost.captured = true;
+    }
+}
+
+thread_local bool drawingRemote = false;
+u32 remoteColor() { return peerColor; }
+bool remoteModel(u32 model) {
+    if (!livePeer) return false;
+    const u32 actor = coop::cachedPlayer(1);
+    const bool match = actor && rd32(actor + 4) == model;
+    if (match) {
+        static bool logged = false;
+        if (!logged) log("[online] using remote costume for model %08x, RGB %06x", model, peerColor);
+        logged = true;
+    }
+    return match;
+}
+void pad(PADStatus* pads) {
+    if (!relay()) return;
+    localPad = pads[0].err == PAD_ERR_NONE ? pads[0] : PADStatus{};
+    pads[1] = livePeer ? remotePad : PADStatus{};
+}
+void drawGuideMap(Ctx& c, const char* hook) {
+    const bool saved = insideGuideDraw;
+    insideGuideDraw = relay();
+#ifdef _WIN32
+    if (insideGuideDraw) refreshGuidePeer();
+#endif
+    mirror::drawOnlineGuide(c, hook);
+    insideGuideDraw = saved;
+}
+
+void guideMapView(u32 viewMatrix) {
+    if (!insideGuideDraw || !gu::inMem1(viewMatrix)) return;
+    std::lock_guard lock(markerMutex);
+    if (!marker.active || std::chrono::steady_clock::now() - marker.time > std::chrono::milliseconds(500)) return;
+    float view[3]{};
+    // The guide map works in tenths of mansion coordinates. Use the same
+    // view matrix sent to the map renderer, including mirror transforms.
+    for (u32 row = 0; row < 3; ++row) {
+        const u32 address = viewMatrix + 16 * row;
+        view[row] = gu::rdf(address + 12);
+        for (u32 axis = 0; axis < 3; ++axis)
+            view[row] += gu::rdf(address + 4 * axis) * (0.1f * marker.world[axis]);
+    }
+    const bool projected = projectGuidePoint(view, marker.guideX, marker.guideY);
+    if (projected && (!marker.onGuide || std::chrono::steady_clock::now() - marker.guideTime > std::chrono::milliseconds(150)))
+        log("[online] guide map marker at %.3f, %.3f", marker.guideX, marker.guideY);
+    marker.onGuide = projected;
+    marker.guideTime = std::chrono::steady_clock::now();
+}
+
+void drawMarkers() {
+    Marker m;
+    { std::lock_guard lock(markerMutex); m = marker; }
+    if (!m.active || std::chrono::steady_clock::now() - m.time > std::chrono::milliseconds(500)) return;
+    auto* viewport = ImGui::GetMainViewport();
+    auto* draw = ImGui::GetForegroundDrawList();
+    const float unit = ImGui::GetFontSize();
+    const ImU32 color = IM_COL32(m.rgb >> 16 & 255, m.rgb >> 8 & 255, m.rgb & 255, 255);
+    if (std::chrono::steady_clock::now() - m.guideTime < std::chrono::milliseconds(150)) {
+        if (m.onGuide) {
+            const ImVec2 point(viewport->Pos.x + m.guideX * viewport->Size.x, viewport->Pos.y + m.guideY * viewport->Size.y);
+            draw->AddCircleFilled(point, 6, color);
+            draw->AddCircle(point, 6, IM_COL32_WHITE);
+            draw->AddText(ImVec2(point.x + 8, point.y - unit / 2), IM_COL32_WHITE, m.name);
+        }
+        return;
+    }
+    const ImVec2 center(viewport->Pos.x + viewport->Size.x - 4*unit, viewport->Pos.y + 4*unit);
+    const float radius = 2.8f*unit;
+    draw->AddCircleFilled(center, radius, IM_COL32(0,0,0,145));
+    draw->AddCircleFilled(center, 3, IM_COL32_WHITE);
+    const float scale = radius / std::max(1200.f, std::hypot(m.dx, m.dz) * 1.12f);
+    ImVec2 dot(center.x + m.dx * scale, center.y + m.dz * scale);
+    draw->AddCircleFilled(dot, 5, color);
+    if (std::abs(m.height)>200) draw->AddText(ImVec2(dot.x+6,dot.y-unit/2), IM_COL32_WHITE, m.height>0?"+":"-");
+    if (m.onScreen) {
+        ImVec2 pos(viewport->Pos.x + m.x*viewport->Size.x - ImGui::CalcTextSize(m.name).x/2,
+                   viewport->Pos.y + m.y*viewport->Size.y - unit);
+        draw->AddText(ImVec2(pos.x+1,pos.y+1),IM_COL32_BLACK,m.name);
+        draw->AddText(pos,IM_COL32_WHITE,m.name);
+    }
+}
+bool enabled() {
+#ifdef _WIN32
+    static const char* value = std::getenv("LM_ONLINE_FAKE");
+    static const char* server = std::getenv("LM_ONLINE_SERVER");
+    static const bool active = (server && *server) || (value && std::string_view(value) == "1");
+    return active;
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr u32 kMagic = 0x4c4d5032; // LMP2, followed by sequence, map, room, XYZ, actor yaw, sender milliseconds
+constexpr u32 kStop = 0x10, kNoCollision = 0x80, kNoShadow = 0x800, kHide = 0x4000;
+constexpr unsigned short kPort = 27621;
+constexpr u32 kPeerInCutscene = 0x80;
+constexpr u32 kLuigiElement = 0x1184;
+constexpr u32 kLuigiElementAmount = 0x1188;
+constexpr u32 kElementShift = 4;
+using Packet = std::array<u32, 17>;
+
+class Client {
+public:
+    Client() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return;
+        started_ = true;
+        socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in server{};
+        server.sin_family = AF_INET;
+        server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (const char* host = std::getenv("LM_ONLINE_SERVER"); host && *host &&
+            inet_pton(AF_INET, host, &server.sin_addr) != 1) {
+            log("[online] invalid server IPv4 address: %s", host);
+            if (socket_ != INVALID_SOCKET) closesocket(socket_);
+            socket_ = INVALID_SOCKET;
+            return;
+        }
+        server.sin_port = htons(kPort);
+        u_long nonblocking = 1;
+        if (socket_ == INVALID_SOCKET ||
+            ioctlsocket(socket_, FIONBIO, &nonblocking) != 0 ||
+            connect(socket_, reinterpret_cast<const sockaddr*>(&server), sizeof(server)) != 0) {
+            log("[online] server socket setup failed (%d)", WSAGetLastError());
+            if (socket_ != INVALID_SOCKET) closesocket(socket_);
+            socket_ = INVALID_SOCKET;
+        }
+    }
+
+    ~Client() {
+        if (socket_ != INVALID_SOCKET) closesocket(socket_);
+        if (started_) WSACleanup();
+    }
+
+    bool update(u32 map, u32 local, bool advertise = true) {
+        if (socket_ == INVALID_SOCKET) return false;
+        const auto now = Clock::now();
+        if (now - lastSend_ >= std::chrono::milliseconds(30)) {
+            lastSend_ = now;
+            Packet packet{kMagic, ++sequence_, map, rd8(local + 0xB4),
+                          rd32(local + 0x44), rd32(local + 0x48), rd32(local + 0x4C), rd32(local + 0x88),
+                          u32(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count())};
+            if (relay()) {
+                packet[0] = 0x4c4d5033;
+                static const std::string_view name = std::getenv("LM_ONLINE_NAME") ? std::getenv("LM_ONLINE_NAME") : "Luigi";
+                for (size_t i=0; i<std::min<size_t>(16,name.size()); ++i)
+                    packet[9+i/4] |= u32(u8(name[i])) << (24-8*(i%4));
+                const auto& outfit = port::settings().sillyLuigi;
+                packet[13] = outfit.colorOn[port::kSillyHat] ? outfit.colorRgb[port::kSillyHat] : 0x1000000;
+                packet[14] = (u32(localPad.button & (PAD_TRIGGER_L|PAD_TRIGGER_R|PAD_TRIGGER_Z|PAD_BUTTON_B)) << 16) |
+                             (u32(u8(localPad.stickX)) << 8) | u8(localPad.stickY);
+                packet[15] = (u32(u8(localPad.substickX)) << 24) | (u32(u8(localPad.substickY)) << 16) |
+                             (u32(localPad.triggerLeft) << 8) | localPad.triggerRight;
+                // Include the placement settings so mismatched rooms cannot share row IDs.
+                packet[16] = (rd16(local + 0x792) & 0x06) | (u32(smallGhostCount() - 1) << 8);
+                const u32 element = rd32(local + kLuigiElement);
+                if (element >= 1 && element <= 4) packet[16] |= element << kElementShift;
+                if (!advertise) packet[16] |= kPeerInCutscene;
+            }
+            const u32 room = packet[3];
+            for (auto& field : packet) field = htonl(field);
+            send(socket_, reinterpret_cast<const char*>(packet.data()), relay() ? sizeof(packet) : 36, 0);
+            if (relay()) {
+                for (auto& [pool, ghost] : ghosts) {
+                    if (ghost.acknowledged) continue;
+                    if (!ghost.captured && !bindGhostActor(ghost, rd32(pool))) continue;
+                    if (!ghost.actor || ghost.room != room) continue;
+                    if (!ghost.captured) {
+                        if (rd32(pool) != ghost.thought || rd32(ghost.thought+0x808) != ghost.actor) continue;
+                        const u32 hp = rd16(ghost.actor+0xfc);
+                        if (hp >= 100) continue;
+                        ghost.hp = hp;
+                        for (int i=0;i<3;++i) ghost.position[i]=rd32(ghost.actor+0x44+4*i);
+                    }
+                    std::array<u32,11> state{0x4c4d4731,sequence_,map,ghost.room,ghost.type,ghost.row,
+                        ghost.hp,u32(ghost.captured),ghost.position[0],ghost.position[1],ghost.position[2]};
+                    for (auto& word : state) word=htonl(word);
+                    send(socket_,reinterpret_cast<const char*>(state.data()),sizeof(state),0);
+                }
+            }
+        }
+
+        for (int i = 0; i < 16; ++i) {
+            Packet packet{};
+            const int size = recv(socket_, reinterpret_cast<char*>(packet.data()), sizeof(packet), 0);
+            if (size == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEMSGSIZE) continue;
+                break;
+            }
+            if (relay() && size == 44) {
+                for (int i=0;i<11;++i) packet[i]=ntohl(packet[i]);
+                if (packet[0]!=0x4c4d5231 || packet[2]!=map || packet[3]!=rd8(local+0xb4) ||
+                    sequence_-packet[1]>15 || packet[6]>=100 || packet[7]>3) continue;
+                bool finite=true;
+                for (int i=8;i<11;++i) finite &= std::abs(std::bit_cast<float>(packet[i]))<=1e6f;
+                if (!finite) continue;
+                for (auto& [pool,g] : ghosts) {
+                    if (g.type!=packet[4] || g.row!=packet[5] || g.room!=packet[3] || !g.actor ||
+                        (g.lastReply && s32(packet[1]-g.lastReply)<=0)) continue;
+                    g.lastReply=packet[1];
+                    if (g.captured) { g.acknowledged=(packet[7]&1)!=0; continue; }
+                    if (rd32(pool)!=g.thought || rd32(g.thought+0x808)!=g.actor) continue;
+                    const u32 hp=std::min(packet[6],rd16(g.actor+0xfc));
+                    wr16(g.actor+0xfc,hp);
+                    wr32(g.thought+0x89c,hp);
+                    if (!(packet[7]&2))
+                        for (int i=0;i<3;++i) wr32(g.actor+0x44+4*i,packet[8+i]);
+                    if (packet[7] & 1) g.pendingFinish = true;
+                }
+                continue;
+            }
+            if (size != (relay() ? int(sizeof(packet)) : 36)) continue;
+            for (auto& field : packet) field = ntohl(field);
+            if (packet[0] != (relay() ? 0x4c4d5033u : kMagic) || packet[3] > 255) continue;
+            const u32 age = sequence_ - packet[1];
+            if (age > 15 || (now - lastReceive_ < std::chrono::milliseconds(500) &&
+                             latest_[2] == packet[2] && latest_[3] == packet[3] &&
+                             sequence_ - latest_[1] <= age)) continue;
+            bool valid = true;
+            for (int axis = 4; axis < 7; ++axis)
+                valid &= std::abs(std::bit_cast<float>(packet[axis])) <= 1000000.0f;
+            if (!valid) continue;
+            if (latest_[2] != packet[2] || latest_[3] != packet[3] || now - lastReceive_ >= std::chrono::milliseconds(500))
+                track_.reset();
+            PoseSample state{};
+            state.sent_ms = packet[8];
+            for (int axis = 0; axis < 3; ++axis) state.pos[axis] = std::bit_cast<float>(packet[4 + axis]);
+            state.rot[0] = packet[7] >> 16;
+            state.rot[1] = packet[7] & 0xffff;
+            track_.push(std::chrono::duration<double>(now.time_since_epoch()).count(), state);
+            if (relay() && (now - lastReceive_ >= std::chrono::milliseconds(500) ||
+                            latest_[2] != packet[2] || latest_[3] != packet[3])) {
+                log("[online] peer received: local map %u room %u; peer map %u room %u",
+                    map, rd8(local + 0xB4), packet[2], packet[3]);
+            }
+            latest_ = packet;
+            lastReceive_ = now;
+        }
+        PoseSample displayed{};
+        const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+        if (track_.eval(seconds, lastEval_ ? seconds - lastEval_ : 0.0, displayed)) {
+            for (int axis = 0; axis < 3; ++axis) latest_[4 + axis] = std::bit_cast<u32>(displayed.pos[axis]);
+            latest_[7] = (u32(displayed.rot[0]) << 16) | u32(displayed.rot[1]);
+        }
+        lastEval_ = seconds;
+        if (relay()) {
+            Marker m{};
+            m.active = latest_[2] == map && now-lastReceive_ < std::chrono::milliseconds(500);
+            m.time = lastReceive_;
+            peerColor = latest_[13] <= 0xffffff ? latest_[13] : 0x1000000;
+            m.rgb = peerColor <= 0xffffff ? peerColor : 0x3ca03c;
+            for (int i=0;i<16;++i) {
+                const u8 ch = u8(latest_[9+i/4] >> (24-8*(i%4)));
+                if (!ch) break;
+                m.name[i] = ch >= 32 && ch <= 126 ? char(ch) : '?';
+            }
+            const float x=std::bit_cast<float>(latest_[4]), y=std::bit_cast<float>(latest_[5]), z=std::bit_cast<float>(latest_[6]);
+            m.world = {x, y, z};
+            m.dx=x-gu::rdf(local+0x44); m.dz=z-gu::rdf(local+0x4c); m.height=y-gu::rdf(local+0x48);
+            const u32 matrix=VA(0x803A3C98)+0x258;
+            auto clip=[&](u32 row) {
+                const u32 a=matrix+16*row;
+                return gu::rdf(a)*x+gu::rdf(a+4)*(y+112)+gu::rdf(a+8)*z+gu::rdf(a+12);
+            };
+            const float w=clip(3);
+            if(w>1 && !(latest_[16] & kPeerInCutscene) && latest_[3]==rd8(local+0xB4)) {
+                const float fov=gu::rdf(VA(0x803A3820)+0x90)*0.017453293f;
+                const float ratio=ws::adjusting() && fov>0 ? ws::fovRatio(1/std::tan(fov/2)) : 1;
+                m.x=.5f+.5f*clip(0)/w*ratio*ws::factor(); m.y=.5f-.5f*clip(1)/w*ratio;
+                m.onScreen=m.x>=0 && m.x<=1 && m.y>=0 && m.y<=1;
+            }
+            remotePad.button = u16(latest_[14]>>16) & (PAD_TRIGGER_L|PAD_TRIGGER_R|PAD_TRIGGER_Z|PAD_BUTTON_B);
+            remotePad.stickX=s8(latest_[14]>>8); remotePad.stickY=s8(latest_[14]);
+            remotePad.substickX=s8(latest_[15]>>24); remotePad.substickY=s8(latest_[15]>>16);
+            remotePad.triggerLeft=u8(latest_[15]>>8); remotePad.triggerRight=u8(latest_[15]);
+            std::lock_guard lock(markerMutex);
+            m.onGuide = marker.onGuide;
+            m.guideX = marker.guideX;
+            m.guideY = marker.guideY;
+            m.guideTime = marker.guideTime;
+            marker = m;
+        }
+        return now - lastReceive_ < std::chrono::milliseconds(500) &&
+               !(latest_[16] & kPeerInCutscene) && latest_[2] == map && latest_[3] == rd8(local + 0xB4);
+    }
+
+    void applyPose(u32 local, u32 puppet) const {
+        if (relay()) {
+            wr16(puppet + 0x792, (rd16(puppet + 0x792) & ~0x06u) | (latest_[16] & 0x06u));
+            const u32 element = (latest_[16] >> kElementShift) & 7;
+            if (element >= 1 && element <= 4) {
+                wr32(puppet + kLuigiElement, element);
+                // The puppet's native nozzle selector uses this meter to allow
+                // element spray. The remote player still owns the actual meter.
+                gu::wrf(puppet + kLuigiElementAmount, element == 1 ? 0.0f : 100.0f);
+            }
+        }
+        // The actor render pass reads the 3x4 world matrix at +8. STOP can
+        // leave that matrix stale, so place the body as well as the actor.
+        constexpr float kAngleToRadians = 6.28318530718f / 65536.0f;
+        const auto turn = s16((latest_[7] >> 16) - rd16(local + 0x88));
+        const float cosine = std::cos(turn * kAngleToRadians);
+        const float sine = std::sin(turn * kAngleToRadians);
+        for (u32 column = 0; column < 12; column += 4) {
+            const float x = gu::rdf(local + 0x08 + column);
+            const float y = gu::rdf(local + 0x18 + column);
+            const float z = gu::rdf(local + 0x28 + column);
+            gu::wrf(puppet + 0x08 + column, cosine * x + sine * z);
+            gu::wrf(puppet + 0x18 + column, y);
+            gu::wrf(puppet + 0x28 + column, -sine * x + cosine * z);
+        }
+        // Preserve Luigi's render offset from his gameplay position.
+        const float dx = gu::rdf(local + 0x14) - gu::rdf(local + 0x44);
+        const float dy = gu::rdf(local + 0x24) - gu::rdf(local + 0x48);
+        const float dz = gu::rdf(local + 0x34) - gu::rdf(local + 0x4C);
+        gu::wrf(puppet + 0x14, std::bit_cast<float>(latest_[4]) + cosine * dx + sine * dz);
+        gu::wrf(puppet + 0x24, std::bit_cast<float>(latest_[5]) + dy);
+        gu::wrf(puppet + 0x34, std::bit_cast<float>(latest_[6]) - sine * dx + cosine * dz);
+        for (u32 axis = 0; axis < 3; ++axis) {
+            wr32(puppet + 0x44 + 4 * axis, latest_[4 + axis]);
+            wr32(puppet + 0x50 + 4 * axis, latest_[4 + axis]);
+            wr32(puppet + 0x5C + 4 * axis, latest_[4 + axis]);
+        }
+        wr32(puppet + 0x88, latest_[7]);
+        wr32(puppet + 0xB4, rd32(local + 0xB4));
+    }
+
+private:
+    SOCKET socket_ = INVALID_SOCKET;
+    bool started_ = false;
+    u32 sequence_ = 0;
+    Clock::time_point lastSend_{};
+    Clock::time_point lastReceive_{};
+    InterpTrack track_;
+    double lastEval_ = 0.0;
+    Packet latest_{};
+};
+
+void finishRemoteCaptures(Ctx& c, u32 map, u32 room) {
+    for (auto& [pool, ghost] : ghosts) {
+        if (!ghost.pendingFinish || ghost.room != room) continue;
+        ghost.pendingFinish = false;
+        if (ghost.captured || !bindGhostActor(ghost, rd32(pool))) continue;
+        const u32 thought = ghost.thought;
+        const u32 row = ghost.row;
+        static const u32 event = hleAlloc(0x40, 8);
+        if (!event) continue;
+        ghost.captured = ghost.acknowledged = true;
+        // Message 3 runs EnThought's completion path and releases its
+        // encounter counters. Message 4 is the reward path and stays local.
+        std::memset(hostp(event), 0, 0x40);
+        wr32(event, 3);
+        const u32 result = gu::call(c, GU_SYM("fn_800C0F08"), {thought, event});
+        log("[online] remote ghost captured: map %u, room %u, row %u, result %u, native completion %u",
+            map, room, row, result, unsigned(rd8(thought + 0x904)));
+        // A guest completion can change the encounter's pool records.
+        return;
+    }
+}
+
+Client& client() {
+    static Client instance;
+    return instance;
+}
+
+void refreshGuidePeer() {
+    const u32 local = coop::cachedPlayer(0);
+    if (gu::inMem1(local)) client().update(rd32(VA(0x804D80C8)), local);
+}
+
+}  // namespace
+#endif
+
+void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u32 local,
+           [[maybe_unused]] u32 puppet, [[maybe_unused]] bool visible) {
+#ifdef _WIN32
+    if (!puppet) { livePeer = false; return; }
+    static bool wasVisible = false;
+    // A cutscene pauses puppet display and combat input, while the relay
+    // connection and the peer's current room stay live.
+    const bool received = local && (visible || relay()) && client().update(map, local, visible);
+    if (visible && relay()) finishRemoteCaptures(c, map, rd8(local + 0xB4));
+    const bool show = visible && received;
+    if (show != wasVisible) {
+        log("[online] puppet %s", show ? "visible" : "hidden");
+        wasVisible = show;
+    }
+    livePeer = show && relay();
+    if (show) client().applyPose(local, puppet);
+    const u32 flags = rd32(puppet + 0x40) | kStop | kNoCollision | kNoShadow;
+    wr32(puppet + 0x40, livePeer ? flags & ~(kHide | kStop) : show ? flags & ~kHide : flags | kHide);
+    static bool equipmentLive_ = false;
+    for (u32 offset = 0x7A4; offset <= 0x7AC; offset += 4) {
+        const u32 item = rd32(puppet + offset);
+        if (gu::inMem1(item)) {
+            const u32 bits = kHide | kStop | kNoCollision;
+            if (!livePeer) wr32(item + 0x40, rd32(item + 0x40) | bits);
+            else if (!equipmentLive_) wr32(item + 0x40, rd32(item + 0x40) & ~bits);
+        }
+    }
+    equipmentLive_ = livePeer;
+#endif
+}
+
+}  // namespace recomp::online

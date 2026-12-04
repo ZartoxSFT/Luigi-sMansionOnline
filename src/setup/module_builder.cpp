@@ -417,7 +417,11 @@ bool buildModule(const Disc& disc, const Progress& progress, std::string& error)
         std::error_code e;
         return std::filesystem::file_size(longPath(a), e) > std::filesystem::file_size(longPath(b), e);
     });
-    const unsigned jobs = std::max(1u, std::min<unsigned>(unsigned(sources.size()), std::thread::hardware_concurrency()));
+    unsigned jobs = std::max(1u, std::min<unsigned>(unsigned(sources.size()), std::thread::hardware_concurrency()));
+    if (const char* limit = std::getenv("LM_MODULE_JOBS")) {
+        const int requested = std::atoi(limit);
+        if (requested > 0) jobs = std::min(jobs, unsigned(requested));
+    }
     std::mutex m;
     size_t next = 0, done = 0;
     std::string failure;

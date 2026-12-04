@@ -1,3 +1,4 @@
+#include "recomp/online.h"
 // Identity tags for frame interpolation (interp.h, docs/INTERPOLATION.md "Tagged interpolation").
 //
 // Hooks on the game's draw entry points open a tag scope around each thing they draw, so every
@@ -102,10 +103,19 @@ HLE(fn_8006033C) {
 // --- S3DModel (characters, Luigi, ghosts, Poltergust, props drawn as actors) ---------------------
 // Model draws take the model instance in r3 (its data at +4); node draws (model, node index);
 // fn_80058A60 loads a mesh's matrices (model, mesh entry), fn_800595B8 draws it (model, mesh).
+namespace {
+struct CostumeDrawScope {
+    bool saved = online::drawingRemote;
+    explicit CostumeDrawScope(u32 model) { online::drawingRemote = saved || online::remoteModel(model); }
+    ~CostumeDrawScope() { online::drawingRemote = saved; }
+};
+}
+
 HLE(fn_80059C54) {
     registerSiteTags();
     TagScope t(TagCat::Object, c.r[3], rd32(c.r[3] + 4));
     interp::tagGroup(c.r[3]);  // one instance: its matrices blend alike (interp.cpp, replayPair)
+    CostumeDrawScope costume(c.r[3]);
     callOriginal(c, "fn_80059C54");
 }
 HLE(fn_80059F6C) {
@@ -116,6 +126,7 @@ HLE(fn_80059F6C) {
     interp::tagGroup(sStreamItem ? sStreamItem : c.r[3]);
     const u32 item = sStreamItem;
     sStreamItem = 0;  // (not for models drawn further inside)
+    CostumeDrawScope costume(c.r[3]);
     callOriginal(c, "fn_80059F6C");
     sStreamItem = item;
 }
@@ -326,16 +337,19 @@ HLE(fn_8005A280) {  // shadow casters
 HLE(fn_800597C0) {
     TagScope t(TagCat::Object, c.r[3], 0x597C0, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
+    CostumeDrawScope costume(c.r[3]);
     callOriginal(c, "fn_800597C0");
 }
 HLE(fn_800598E0) {
     TagScope t(TagCat::Object, c.r[3], 0x598E0, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
+    CostumeDrawScope costume(c.r[3]);
     callOriginal(c, "fn_800598E0");
 }
 HLE(fn_800599E8) {
     TagScope t(TagCat::Object, c.r[3], 0x599E8, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
+    CostumeDrawScope costume(c.r[3]);
     callOriginal(c, "fn_800599E8");
 }
 HLE(fn_80058A60) {
@@ -394,6 +408,7 @@ HLE(fn_80015CF4) {
 HLE(fn_80015BDC) {
     TagScope t(TagCat::World, c.r[3], 0x15BDC);
     mirror::mapViewMatrix(c);
+    online::guideMapView(c.r[3]);
     callOriginal(c, "fn_80015BDC");
     mirror::afterMapViewMatrix();
 }

@@ -26,6 +26,7 @@
 #include "recomp/guest_util.h"
 #include "recomp/hle.h"
 #include "recomp/rarc.h"
+#include "recomp/online.h"
 #include "recomp/unused2.h"
 #include "recomp/version.h"
 
@@ -296,12 +297,26 @@ bool editTable(rarc::Archive& a, const char* path, const std::function<void(Jmp&
 
 }  // namespace
 
-u32 mapArchive2Key() { return (placementsOn() ? 1u : 0u) | (spiritsOn() ? 2u : 0u); }
+u32 mapArchive2Key() { return (placementsOn() ? 1u : 0u) | (spiritsOn() ? 2u : 0u) | (u32(online::smallGhostCount()-1) << 2); }
 
 Bytes buildMapArchive2() {
     rarc::Archive a;
     if (!a.parse(rarc::decompress(rarc::readDisc("/Map/map2.szp")))) return {};
     const bool place = placementsOn(), spirits = spiritsOn();
+    if (online::smallGhostCount() > 1) {
+        editTable(a, "jmp/enemyinfo", [&](Jmp& table) {
+            const size_t originals = table.rows.size();
+            for (size_t i = 0; i < originals; ++i) {
+                const Bytes original = table.rows[i];
+                const auto type = table.str(original, "name");
+                // Exact retail common ghost types. Never clone portraits, bosses,
+                // Boos, Speedy Spirits, or an unknown variant based on current HP.
+                if (type != "yapoo1" && type != "topoo1") continue;
+                for (int copy = 1; copy < online::smallGhostCount(); ++copy)
+                    table.rows.push_back(original);
+            }
+        });
+    }
     if (place) {
         for (const char* table : {"characterinfo", "enemyinfo"}) {
             editTable(a, (std::string("jmp/") + table).c_str(), [&](Jmp& t) {

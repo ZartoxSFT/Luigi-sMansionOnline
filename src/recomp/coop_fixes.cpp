@@ -6,6 +6,7 @@
 #include "recomp/guest_util.h"
 #include "recomp/hle.h"
 #include "recomp/mirror_world.h"
+#include "recomp/online.h"
 #include "recomp/skip.h"
 #include "recomp/version.h"
 #include "recomp/widescreen.h"
@@ -204,6 +205,10 @@ void setCamera1(Ctx& c, bool gbh) {
 bool gbhView() { return fixes() && sGbhView; }
 
 HLE(fn_80011150) {
+    if (online::enabled()) {
+        gu::call(c, VA(0x80010F20));  // the normal solo viewport and Game Boy Horror
+        return;
+    }
     if (!fixes() || off(8)) return callOriginal(c, "fn_80011150");
     // The GBH camera finishes its own exit after the frame closes: camera 1 goes back to player 2
     // a few frames later (switched at once, the GBH picture stayed on screen).
@@ -298,6 +303,10 @@ HLE(fn_800112F8) {
     if (active()) {
         sCached[0] = player(c, 0);
         sCached[1] = player(c, 1);
+    }
+    if (online::enabled()) {
+        const u32 local = rd32(kCurScene) == kSceneMainGame ? sCached[0] : 0;
+        online::frame(c, rd32(kCurMapNo), local, sCached[1], local && !eventControl(local));
     }
     if (fixes()) {
         const u32 p1 = player(c, 0), p2 = player(c, 1);

@@ -1,3 +1,4 @@
+#include "recomp/online.h"
 // In-game overlay menu (F1 toggles, Esc closes): Visuals / Sound / Controls / Enhancements / Game.
 // Drawn with Aurora's Dear ImGui on the host thread between the guest's present
 // and aurora_end_frame. While it is open the game receives neutral pad input.
@@ -404,7 +405,8 @@ void applyWindowSettings() {
     // Automated runs (scripted --input, or LM_BACKGROUND=1) never pause when another window
     // takes focus, so several test instances can run side by side.
     static const bool sBackground = !port::options().inputScript.empty() || std::getenv("LM_BACKGROUND") != nullptr;
-    aurora_set_pause_on_focus_lost(port::settings().enhancements.pauseOnFocusLoss && !sBackground);
+    // Pausing either local instance starves the relay when testing in two windows.
+    aurora_set_pause_on_focus_lost(port::settings().enhancements.pauseOnFocusLoss && !sBackground && !online::enabled());
     if (sBackground) aurora_set_background_input(true);
 }
 

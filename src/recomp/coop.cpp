@@ -24,6 +24,7 @@
 #include "port/settings.h"
 #include "recomp/guest_util.h"
 #include "recomp/hle.h"
+#include "recomp/online.h"
 #include "recomp/runtime.h"
 #include "recomp/version.h"
 
@@ -48,18 +49,19 @@ bool sFixes = false;
 
 bool wanted() {
     static const bool sEnv = envFlag("LM_COOP");
-    return sEnv || port::settings().enhancements.twoPlayer;
+    return sEnv || online::enabled() || port::settings().enhancements.twoPlayer;
 }
 
 bool fixesWanted() {
     static const bool sEnv = envFlag("LM_COOP_FIXES");
-    return wanted() && (sEnv || port::settings().enhancements.coopImprovements);
+    return !online::enabled() && wanted() && (sEnv || port::settings().enhancements.coopImprovements);
 }
 
 bool active() { return sActive; }
 bool fixes() { return sActive && sFixes; }
 
 void onMapSetup(Ctx& c) {
+    online::resetGhosts();
     const bool on = wanted();
     if (on && rd32(kGamePad2) == 0) {
         // The AR cave: new JUTGamePad(EPadPort 1) stored in sGamePad[1]. The constructor links
@@ -83,7 +85,7 @@ void onMapSetup(Ctx& c) {
     // the Poltergust, the Game Boy Horror and every element medal from the start. With the co-op
     // improvements player 2 gets player 1's bits instead (coop_fixes.cpp), so it stays off.
     for (u32 i = 0; i < kPatchCount; i++)
-        setPatch(kPatchFirst + i, on && (sMask >> i & 1) && !(sFixes && kPatchFirst + i == 43));
+        setPatch(kPatchFirst + i, on && (sMask >> i & 1) && !((sFixes || online::enabled()) && kPatchFirst + i == 43));
     onMapSetupFixes(c);
 }
 

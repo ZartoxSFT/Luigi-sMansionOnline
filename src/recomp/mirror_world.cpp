@@ -5,6 +5,7 @@
 #include "recomp/mirror_world.h"
 
 #include "recomp/coop.h"
+#include "recomp/online.h"
 #include "recomp/guest_util.h"
 #include "recomp/hidden_mansion.h"
 #include "recomp/hle.h"
@@ -154,6 +155,8 @@ void onFrame() {
     log("[mirror] European game: stereo swap and map sign %s", on ? "mirrored" : "normal");
 }
 
+void drawOnlineGuide(Ctx& c, const char* hook) { mapDraw(c, hook); }
+
 }  // namespace mirror
 
 // ---- Hooks ----------------------------------------------------------------------------------
@@ -163,8 +166,10 @@ HLE(fn_8018865C) { hm::callMirror(c, "fn_8018865C"); }
 HLE(fn_80189054) { hm::callMirror(c, "fn_80189054"); }
 
 // Both games (`us pal`): the map draws.
-HLE(fn_80029DD4) { mirror::mapDraw(c, "fn_80029DD4"); }
-HLE(fn_8002A01C) { mirror::mapDraw(c, "fn_8002A01C"); }
+HLE(fn_80029DD4) { if (!online::enabled()) return mirror::mapDraw(c, "fn_80029DD4");
+    online::drawGuideMap(c, "fn_80029DD4"); }
+HLE(fn_8002A01C) { if (!online::enabled()) return mirror::mapDraw(c, "fn_8002A01C");
+    online::drawGuideMap(c, "fn_8002A01C"); }
 
 // fn_8001D894(model, packet): GXSetCullMode from the packet's cull index, the mirrored row when
 // lbl_804D8230 is set. Inside the mirrored map draw (USA game) it reads as set for this call only,

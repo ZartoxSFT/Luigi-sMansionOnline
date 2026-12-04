@@ -1,3 +1,4 @@
+#include "recomp/online.h"
 // HLE: controllers, via Aurora's PAD (SDL gamepads + keyboard bindings), plus
 // an optional scripted input for automated testing (--input).
 #include "recomp/ghost_lights.h"
@@ -210,6 +211,7 @@ HLE(PADRead) {
         st[0].stickX = st[0].stickY = st[0].substickX = st[0].substickY = 0;
         st[0].triggerLeft = st[0].triggerRight = st[0].analogA = st[0].analogB = 0;
     }
+    online::pad(st);
     sLastButtons = st[0].err == PAD_ERR_NONE ? st[0].button : 0;
     for (int i = 0; i < PAD_MAX_CONTROLLERS; i++) {
         const u32 p = c.r[3] + 12 * i;

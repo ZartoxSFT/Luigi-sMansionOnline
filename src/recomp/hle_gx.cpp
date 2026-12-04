@@ -13,6 +13,7 @@
 #include "recomp/gx_bridge.h"
 #include "recomp/hle.h"
 #include "recomp/interp.h"
+#include "recomp/online.h"
 #include "recomp/runtime.h"
 #include "recomp/sched.h"
 #include "recomp/silly_world.h"
@@ -199,6 +200,7 @@ int sProjEmittedShift = 0;          // 2D shift (ws::ShiftScope) the emitted pro
 
 struct {
     f32 left = 0, wd = kLogicalWidth;
+    f32 top = 0, ht = 480.0f;
 } sVp;
 // A partial viewport set by a HUD element (ws::AnchorScope: the GBH's live 3D view) is sent
 // to Aurora moved and narrowed like the 2D around it, with this anchor; scissors set while
@@ -524,6 +526,31 @@ ProjMode classifyHeld() {
 }
 
 }  // namespace
+
+bool online::projectGuidePoint(const float view[3], float& x, float& y) {
+    if (!sProjSet) return false;
+    float clip[4]{};
+    for (int row = 0; row < 4; ++row) {
+        clip[row] = sProj.m[row][3];
+        for (int column = 0; column < 3; ++column)
+            clip[row] += sProj.m[row][column] * view[column];
+    }
+    if (clip[3] <= 0.0f) return false;
+    if (drawMode(ProjMode::Plain) == ProjMode::Scaled && sProj.type == GX_PERSPECTIVE) {
+        const float fov = ws::fovRatio(sProj.m[1][1]);
+        clip[0] *= ws::factor() * fov;
+        clip[1] *= fov;
+    }
+    const float u = 0.5f + 0.5f * clip[0] / clip[3];
+    const float v = 0.5f - 0.5f * clip[1] / clip[3];
+    if (!(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f)) return false;
+    const float left = sVpFollow ? pillarX(sVp.left, sVpAnchor, sVpShift) : sVp.left;
+    const float width = sVpFollow ? sVp.wd * ws::factor() : sVp.wd;
+    x = (left + u * width) / kLogicalWidth;
+    y = (sVp.top + v * sVp.ht) / 480.0f;
+    return true;
+}
+
 
 // Vertex layout for interp's vertex-array tracking (interp_vtx.cpp).
 int gx::vtxAttrSize(int fmt, int attr) { return fmt < GX_MAX_VTXFMT ? attrSize(fmt, attr) : -1; }
@@ -1288,7 +1315,9 @@ GXHLE(GXSetCurrentMtx) {
 static std::pair<f32, f32> setViewport(const Ctx& c) {
     sRawCheck = true;
     sVp.left = farg(c, 1);
+    sVp.top = farg(c, 2);
     sVp.wd = farg(c, 3);
+    sVp.ht = farg(c, 4);
     sVpFollow = !viewportFull() && ws::inHudScope();
     sVpAnchor = sVpFollow ? scopeAnchor() : 0;
     sVpShift = sVpFollow ? ws::hudShift() : 0;
@@ -1423,7 +1452,7 @@ static void noteTexImage(u32 obj, u32 image) {
 }
 GXHLE_CPU(GXInitTexObj) {
     // F1 > Enhancements > Silly: Luigi's clothes / Poltergust colours (a recoloured host copy).
-    const void* image = recomp::silly::texOverride(c.r[4], u16(c.r[5]), u16(c.r[6]), c.r[7]);
+    const void* image = silly::texOverride(c.r[4], u16(c.r[5]), u16(c.r[6]), c.r[7], online::drawingRemote);
     GXInitTexObj(sTex.forInit(c.r[3], kTexTag), image ? image : ptr(c.r[4]), u16(c.r[5]), u16(c.r[6]), GXTexFmt(c.r[7]),
                  GXTexWrapMode(c.r[8]), GXTexWrapMode(c.r[9]), GXBool(c.r[10]));
     noteTexImage(c.r[3], c.r[4]);

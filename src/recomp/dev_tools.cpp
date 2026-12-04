@@ -1,3 +1,4 @@
+#include "recomp/online.h"
 // Developer tools: leftover debug displays, map warps and the info overlay (model viewer:
 // model_viewer.cpp). Addresses are US GLME01 (VA() maps them to the European game's, see
 // recomp/version.h); how each was found: docs/UNUSED_CONTENT.md.
@@ -420,6 +421,7 @@ bool handleKey(const SDL_Event& ev) {
 }
 
 void drawOverlays() {
+    online::drawMarkers();
     ImGuiViewport* vp = ImGui::GetMainViewport();
     if (!sReportShown.empty()) {
         // JUTReport coordinates are in the game's 640x480 screen.
