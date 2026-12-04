@@ -65,9 +65,11 @@ namespace {
 struct SharedGhost {
     u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
     bool captured{}, acknowledged{}, pendingFinish{};
+    bool rewardRequested{}, rewardGranted{};
     std::array<u32,3> position{};
 };
 std::map<u32, SharedGhost> ghosts; // Local pool record to stable map placement.
+u32 completingRemoteThought = 0;
 
 bool bindGhostActor(SharedGhost& ghost, u32 thought) {
     if (!gu::inMem1(thought)) return false;
@@ -115,10 +117,27 @@ void ghostEvent(u32 thought, u32 message) {
     if (!bindGhostActor(ghost, thought)) return;
     // EnThought message 3 finishes the capture and releases the encounter
     // bookkeeping. Message 4 can arrive during the suction sequence.
-    if (message == 3) {
+    if (message == 3 && !ghost.captured) {
+        for (u32 axis = 0; axis < 3; ++axis)
+            ghost.position[axis] = rd32(ghost.actor + 0x44 + 4 * axis);
         ghost.hp = 0;
         ghost.captured = true;
     }
+}
+
+// PAL's EnThought capture-completion path calls this routine for its
+// item drop. Delay just that call so the relay can choose one recipient.
+HLE(fn_800E83A0__14unkEnCharacterFv) {
+    const u32 thought = c.r[3];
+    if (relay() && gu::inMem1(thought)) {
+        if (thought == completingRemoteThought) return;
+        const auto it = ghosts.find(rd32(thought + 0x80c));
+        if (it != ghosts.end() && it->second.captured && it->second.thought == thought) {
+            if (!it->second.acknowledged) it->second.rewardRequested = true;
+            return;
+        }
+    }
+    callOriginal(c, "fn_800E83A0__14unkEnCharacterFv");
 }
 
 thread_local bool drawingRemote = false;
@@ -267,7 +286,7 @@ public:
                           rd32(local + 0x44), rd32(local + 0x48), rd32(local + 0x4C), rd32(local + 0x88),
                           u32(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count())};
             if (relay()) {
-                packet[0] = 0x4c4d5033;
+                packet[0] = 0x4c4d5034;
                 static const std::string_view name = std::getenv("LM_ONLINE_NAME") ? std::getenv("LM_ONLINE_NAME") : "Luigi";
                 for (size_t i=0; i<std::min<size_t>(16,name.size()); ++i)
                     packet[9+i/4] |= u32(u8(name[i])) << (24-8*(i%4));
@@ -298,7 +317,7 @@ public:
                         ghost.hp = hp;
                         for (int i=0;i<3;++i) ghost.position[i]=rd32(ghost.actor+0x44+4*i);
                     }
-                    std::array<u32,11> state{0x4c4d4731,sequence_,map,ghost.room,ghost.type,ghost.row,
+                    std::array<u32,11> state{0x4c4d4732,sequence_,map,ghost.room,ghost.type,ghost.row,
                         ghost.hp,u32(ghost.captured),ghost.position[0],ghost.position[1],ghost.position[2]};
                     for (auto& word : state) word=htonl(word);
                     send(socket_,reinterpret_cast<const char*>(state.data()),sizeof(state),0);
@@ -315,8 +334,8 @@ public:
             }
             if (relay() && size == 44) {
                 for (int i=0;i<11;++i) packet[i]=ntohl(packet[i]);
-                if (packet[0]!=0x4c4d5231 || packet[2]!=map || packet[3]!=rd8(local+0xb4) ||
-                    sequence_-packet[1]>15 || packet[6]>=100 || packet[7]>3) continue;
+                if (packet[0]!=0x4c4d5232 || packet[2]!=map || packet[3]!=rd8(local+0xb4) ||
+                    sequence_-packet[1]>15 || packet[6]>=100 || packet[7]>7) continue;
                 bool finite=true;
                 for (int i=8;i<11;++i) finite &= std::abs(std::bit_cast<float>(packet[i]))<=1e6f;
                 if (!finite) continue;
@@ -324,7 +343,11 @@ public:
                     if (g.type!=packet[4] || g.row!=packet[5] || g.room!=packet[3] || !g.actor ||
                         (g.lastReply && s32(packet[1]-g.lastReply)<=0)) continue;
                     g.lastReply=packet[1];
-                    if (g.captured) { g.acknowledged=(packet[7]&1)!=0; continue; }
+                    if (g.captured) {
+                        g.acknowledged = (packet[7] & 1) != 0;
+                        g.rewardGranted = (packet[7] & 4) != 0;
+                        continue;
+                    }
                     if (rd32(pool)!=g.thought || rd32(g.thought+0x808)!=g.actor) continue;
                     const u32 hp=std::min(packet[6],rd16(g.actor+0xfc));
                     wr16(g.actor+0xfc,hp);
@@ -337,7 +360,7 @@ public:
             }
             if (size != (relay() ? int(sizeof(packet)) : 36)) continue;
             for (auto& field : packet) field = ntohl(field);
-            if (packet[0] != (relay() ? 0x4c4d5033u : kMagic) || packet[3] > 255) continue;
+            if (packet[0] != (relay() ? 0x4c4d5034u : kMagic) || packet[3] > 255) continue;
             const u32 age = sequence_ - packet[1];
             if (age > 15 || (now - lastReceive_ < std::chrono::milliseconds(500) &&
                              latest_[2] == packet[2] && latest_[3] == packet[3] &&
@@ -473,13 +496,29 @@ void finishRemoteCaptures(Ctx& c, u32 map, u32 room) {
         if (!event) continue;
         ghost.captured = ghost.acknowledged = true;
         // Message 3 runs EnThought's completion path and releases its
-        // encounter counters. Message 4 is the reward path and stays local.
+        // encounter counters. The item drop hook skips this remote replay.
         std::memset(hostp(event), 0, 0x40);
         wr32(event, 3);
+        completingRemoteThought = thought;
         const u32 result = gu::call(c, GU_SYM("fn_800C0F08"), {thought, event});
+        completingRemoteThought = 0;
         log("[online] remote ghost captured: map %u, room %u, row %u, result %u, native completion %u",
             map, room, row, result, unsigned(rd8(thought + 0x904)));
         // A guest completion can change the encounter's pool records.
+        return;
+    }
+}
+
+void grantCaptureRewards(Ctx& c, u32 room) {
+    for (auto& [pool, ghost] : ghosts) {
+        if (!ghost.rewardRequested || !ghost.acknowledged || ghost.room != room) continue;
+        ghost.rewardRequested = false;
+        if (!ghost.rewardGranted || rd32(pool) != ghost.thought) continue;
+        Ctx saved = c;
+        c.r[3] = ghost.thought;
+        callOriginal(c, "fn_800E83A0__14unkEnCharacterFv");
+        c = saved;
+        log("[online] native capture drop granted for row %u", ghost.row);
         return;
     }
 }
@@ -505,7 +544,11 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
     // A cutscene pauses puppet display and combat input, while the relay
     // connection and the peer's current room stay live.
     const bool received = local && (visible || relay()) && client().update(map, local, visible);
-    if (visible && relay()) finishRemoteCaptures(c, map, rd8(local + 0xB4));
+    if (visible && relay()) {
+        const u32 room = rd8(local + 0xB4);
+        grantCaptureRewards(c, room);
+        finishRemoteCaptures(c, map, room);
+    }
     const bool show = visible && received;
     if (show != wasVisible) {
         log("[online] puppet %s", show ? "visible" : "hidden");

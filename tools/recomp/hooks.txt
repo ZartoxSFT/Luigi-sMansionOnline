@@ -123,6 +123,7 @@ fn_800B9488 us pal jp
 fn_800AD5AC us pal jp
 fn_800AE1A4 us pal jp
 fn_800C0F08 us pal jp
+fn_800E83A0__14unkEnCharacterFv pal
 fn_800C08DC us pal jp
 fn_80081BCC us pal jp
 getValue__Q24Koga8ToolDataCFiPCcPPCc us pal jp

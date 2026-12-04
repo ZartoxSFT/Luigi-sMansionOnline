@@ -1,4 +1,4 @@
-"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP3)."""
+"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP4)."""
 import argparse
 import socket
 import time
@@ -8,8 +8,8 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 
 
 GHOST = struct.Struct("!8I3f")
-GHOST_UPDATE = int.from_bytes(b"LMG1", "big")
-GHOST_REPLY = int.from_bytes(b"LMR1", "big")
+GHOST_UPDATE = int.from_bytes(b"LMG2", "big")
+GHOST_REPLY = int.from_bytes(b"LMR2", "big")
 
 
 def ghost_reply(ledger, address, data, peers):
@@ -22,20 +22,22 @@ def ghost_reply(ledger, address, data, peers):
     if key not in ledger:
         if len(ledger) >= 4096:
             return
-        ledger[key] = address, seq, hp, captured, (x, y, z)
-    owner, previous, life, done, position = ledger[key]
-    owner_state = peers.get(owner)
-    if (owner_state is None or owner_state[1][2:4] != (game_map, room)
-            or owner_state[1][13] & 0x80
-            or time.monotonic() - owner_state[0] >= 0.5):
-        owner, previous, position = address, seq, (x, y, z)
-    if address == owner and 0 < (seq - previous) % (1 << 32) < (1 << 31):
-        previous, position = seq, (x, y, z)
-    life, done = min(hp, life), max(captured, done)
-    if done:
-        life = 0
-    ledger[key] = owner, previous, life, done, position
-    return GHOST.pack(GHOST_REPLY, seq, *placement, life, done | (2 if address == owner else 0), *position)
+        ledger[key] = address, seq, hp, None, (x, y, z)
+    owner, previous, life, captor, position = ledger[key]
+    if captor is None:
+        owner_state = peers.get(owner)
+        if (owner_state is None or owner_state[1][2:4] != (game_map, room)
+                or owner_state[1][13] & 0x80
+                or time.monotonic() - owner_state[0] >= 0.5):
+            owner, previous, position = address, seq, (x, y, z)
+        if address == owner and 0 < (seq - previous) % (1 << 32) < (1 << 31):
+            previous, position = seq, (x, y, z)
+        if captured:
+            captor, position = address, (x, y, z)
+    life = 0 if captor is not None else min(hp, life)
+    ledger[key] = owner, previous, life, captor, position
+    flags = int(captor is not None) | (2 if address == owner else 0) | (4 if address == captor else 0)
+    return GHOST.pack(GHOST_REPLY, seq, *placement, life, flags, *position)
 
 
 def serve(server):
@@ -62,7 +64,7 @@ def serve(server):
         if len(data) != PACKET.size:
             continue
         state = PACKET.unpack(data)
-        if state[0] != b"LMP3" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
+        if state[0] != b"LMP4" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
         if state[13] >> 8 > 2:
             continue
