@@ -90,6 +90,7 @@ const AppearPoint kAppear[] = {
 
 std::atomic<int> sWarpMap{-1};
 std::atomic<int> sWarpAppear{0};
+std::atomic<bool> sWarpSkipEntryEvents{true};
 u32 sGameScene = 0xFFFFFFFF;  // scene id the game scene setup ran under
 u32 sLuigi = 0;                // Luigi's actor, seen by his update this frame
 u32 sLuigiFrames = 0;          // consecutive frames Luigi's update ran since the last map setup
@@ -137,9 +138,10 @@ const AppearPoint* mansionAppearPoints(int* count) {
     *count = int(std::size(kAppear));
     return kAppear;
 }
-void requestWarp(int map, int appearPoint) {
+void requestWarp(int map, int appearPoint, bool skipEntryEvents) {
     rooms::cancel();
     sWarpAppear = appearPoint;
+    sWarpSkipEntryEvents = skipEntryEvents;
     sWarpMap = map;
 }
 bool inGameScene() { return sStatus.inGame; }
@@ -207,6 +209,8 @@ HLE(fn_8000C188) {
 HLE(fn_8002B6D4) {
     const u32 trig = c.r[3];
     callOriginal(c, "fn_8002B6D4");
+    if (c.r[3] == 1 && online::holdBossIntro(rd32(kCurMapNo), rd16(trig + 0x38)))
+        c.r[3] = 0;
     if (!sVisit || !port::settings().enhancements.dbgWarpSkipEvents) return;
     bool held = false;
     for (u32 t : sSuppressed) held |= t == trig;
@@ -243,7 +247,7 @@ HLE(fn_8000B4A0) {
         if (scene == sGameScene && rd32(kReqSceneId) == scene && rd32(kSceneChanging) == 0 && sSetupFrames >= 60 &&
             (sLuigiFrames >= 30 || sSetupFrames >= 300) && rd32(kEventCursor) == 0) {
             sWarpMap = -1;
-            sArrivalPending = true;
+            sArrivalPending = sWarpSkipEntryEvents.load();
             log("[dev] warp to map %d (appear point %d)", map, sWarpAppear.load());
             wr32(kAppearPoint, u32(sWarpAppear.load()));
             wr32(kNextMapNo, u32(map));

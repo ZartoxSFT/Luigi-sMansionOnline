@@ -7,6 +7,7 @@
 #include "recomp/hle.h"
 #include "recomp/lightning_test.h"
 #include "recomp/mirror_world.h"
+#include "recomp/online.h"
 #include "recomp/runtime.h"
 #include "recomp/silly_world.h"
 #include "recomp/version.h"
@@ -245,6 +246,7 @@ HLE(fn_800B783C) {
 // Mansion rules off (no Boolossus movement mode in the USA release).
 HLE(fn_800B84E4) {
     const u32 self = c.r[3];
+    online::applyRemoteAim(self);
     if (ver::pal() && inMem1(self)) {
         const u32 mode = self + VOFF(0x134C, 0x1350);
         static bool sRideSet = false;

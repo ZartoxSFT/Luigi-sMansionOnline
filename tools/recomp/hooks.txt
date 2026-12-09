@@ -392,6 +392,11 @@ fn_801589A8 us pal jp
 fn_80151CC8 us pal jp
 fn_80059710 us pal jp
 
+# PAL chest setup and loot release, and the positional Poltergust effect update.
+fn_80156E38 pal
+fn_8015745C pal
+fn_800BADB8 pal
+
 # Per-version mansions (hidden_mansion.cpp syncConstants, docs/VERSION_DIFFERENCES.md): Chauncey's
 # approach state fn_8009FD54 stops at the distance its two later loads give (USA 15f, Japan 10f,
 # PAL normal 20f): those loads re-pointed at the 10f / 20f / 15f literal (r2-relative).

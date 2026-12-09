@@ -1,7 +1,7 @@
 import time
 import unittest
 
-from online_relay import GHOST, GHOST_UPDATE, ghost_reply
+from online_relay import BOSSES, GHOST, GHOST_UPDATE, KEYS, ROOM, boss_reply, ghost_reply, key_reply, room_reply
 
 
 class CaptureRewardTest(unittest.TestCase):
@@ -21,6 +21,38 @@ class CaptureRewardTest(unittest.TestCase):
         self.assertEqual(report(a, 2, 93, 0, 1), (0, 3, 200))
         self.assertEqual(report(b, 2, 93, 0, 1), (0, 5, 200))
         self.assertEqual(report(a, 3, 94, 0, 1), (0, 7, 0))
+
+
+class SharedProgressTest(unittest.TestCase):
+    @staticmethod
+    def pose(seq, game_map=2, room=41, flags=0x80000000):
+        return (b"LMP4", seq, game_map, room, *([0] * 9), flags)
+
+    def test_room_light_waits_for_matching_pose_and_survives_rejoin(self):
+        ledger = {}
+        self.assertIsNone(room_reply(ledger, ROOM.pack(b"LMS1", 1, 2, 41, 1), self.pose(2)))
+        self.assertIsNone(room_reply(ledger, ROOM.pack(b"LMS1", 2, 2, 40, 1), self.pose(2)))
+        self.assertEqual(ROOM.unpack(room_reply(ledger, ROOM.pack(b"LMS1", 2, 2, 41, 1), self.pose(2)))[-1], 1)
+        self.assertEqual(ROOM.unpack(room_reply(ledger, ROOM.pack(b"LMS1", 1, 2, 41, 0), self.pose(1)))[-1], 1)
+        self.assertEqual(ROOM.unpack(room_reply(ledger, ROOM.pack(b"LMS1", 2, 2, 41, 2), self.pose(2)))[-1], 3)
+
+    def test_consumed_key_cannot_be_restored_by_an_old_inventory(self):
+        ledger = {}
+        held = [0x01000000, 0, 0, 0]
+        empty = [0] * 4
+        grant = KEYS.pack(b"LMK1", 1, 2, 0, *held, *empty)
+        spend = KEYS.pack(b"LMK1", 2, 2, 0, *empty, *held)
+        self.assertEqual(KEYS.unpack(key_reply(ledger, grant, self.pose(1)))[4:8], tuple(held))
+        self.assertEqual(KEYS.unpack(key_reply(ledger, spend, self.pose(2)))[4:8], tuple(empty))
+        self.assertEqual(KEYS.unpack(key_reply(ledger, grant, self.pose(1)))[4:], tuple(empty + held))
+        self.assertEqual(KEYS.unpack(key_reply(ledger, grant, self.pose(1, flags=0x100)))[4:8], tuple(held))
+
+    def test_boss_results_merge_separately_and_reject_invalid_masks(self):
+        ledger = {}
+        self.assertIsNone(boss_reply(ledger, BOSSES.pack(b"LMB1", 1, 10, 16), self.pose(1, 10)))
+        boss_reply(ledger, BOSSES.pack(b"LMB1", 1, 10, 1), self.pose(1, 10))
+        response = boss_reply(ledger, BOSSES.pack(b"LMB1", 2, 13, 2), self.pose(2, 13))
+        self.assertEqual(BOSSES.unpack(response), (b"LMV1", 2, 13, 3))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,41 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 GHOST = struct.Struct("!8I3f")
 GHOST_UPDATE = int.from_bytes(b"LMG2", "big")
 GHOST_REPLY = int.from_bytes(b"LMR2", "big")
+ROOM = struct.Struct("!4sIIII")
+KEYS = struct.Struct("!4sIII8I")
+BOSSES = struct.Struct("!4sIII")
+
+
+def room_reply(ledger, data, pose):
+    magic, seq, game_map, room, flags = ROOM.unpack(data)
+    if (magic != b"LMS1" or game_map != 2 or room >= 128 or flags > 3
+            or seq != pose[1] or (game_map, room) != pose[2:4]):
+        return
+    key = (pose[13] >> 8) & 3, room
+    ledger[key] = ledger.get(key, 0) | flags
+    return ROOM.pack(b"LMT1", seq, game_map, room, ledger[key])
+
+
+def key_reply(ledger, data, pose):
+    magic, seq, game_map, chunk, *words = KEYS.unpack(data)
+    if (magic != b"LMK1" or seq != pose[1] or game_map != 2 or game_map != pose[2] or chunk > 1):
+        return
+    key = (pose[13] >> 8) & 3, chunk
+    previous = ledger.get(key, [0] * 8)
+    merged = [old | new for old, new in zip(previous, words)]
+    for i in range(4):
+        merged[i] &= ~merged[i + 4]
+    ledger[key] = merged
+    return KEYS.pack(b"LMU1", seq, game_map, chunk, *merged)
+
+
+def boss_reply(ledger, data, pose):
+    magic, seq, game_map, defeated = BOSSES.unpack(data)
+    if magic != b"LMB1" or seq != pose[1] or game_map != pose[2] or defeated > 15:
+        return
+    settings = (pose[13] >> 8) & 3
+    ledger[settings] = ledger.get(settings, 0) | defeated
+    return BOSSES.pack(b"LMV1", seq, game_map, ledger[settings])
 
 
 def ghost_reply(ledger, address, data, peers):
@@ -18,7 +53,7 @@ def ghost_reply(ledger, address, data, peers):
             or captured > 1 or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
     placement = game_map, room, kind, row
-    key = (peers[address][1][13] >> 8, *placement)
+    key = ((peers[address][1][13] >> 8) & 3, *placement)
     if key not in ledger:
         if len(ledger) >= 4096:
             return
@@ -43,6 +78,9 @@ def ghost_reply(ledger, address, data, peers):
 def serve(server):
     peers = {}
     ledger = {}
+    rooms = {}
+    keys = {}
+    bosses = {}
     mismatch_reported = False
     while True:
         data, address = server.recvfrom(65535)
@@ -55,6 +93,27 @@ def serve(server):
             mismatch_reported = False
         if not peers:
             ledger.clear()
+            rooms.clear()
+            keys.clear()
+            bosses.clear()
+        if len(data) == BOSSES.size:
+            if address in peers:
+                response = boss_reply(bosses, data, peers[address][1])
+                if response:
+                    server.sendto(response, address)
+            continue
+        if len(data) == KEYS.size:
+            if address in peers:
+                response = key_reply(keys, data, peers[address][1])
+                if response:
+                    server.sendto(response, address)
+            continue
+        if len(data) == ROOM.size:
+            if address in peers:
+                response = room_reply(rooms, data, peers[address][1])
+                if response:
+                    server.sendto(response, address)
+            continue
         if len(data) == GHOST.size:
             if address in peers and GHOST.unpack(data)[2:4] == peers[address][1][2:4]:
                 response = ghost_reply(ledger, address, data, peers)
@@ -66,7 +125,7 @@ def serve(server):
         state = PACKET.unpack(data)
         if state[0] != b"LMP4" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
-        if state[13] >> 8 > 2:
+        if (state[13] >> 8) & 3 == 3:
             continue
         if address not in peers and len(peers) >= 2:
             continue
@@ -81,7 +140,7 @@ def serve(server):
         for other, (arrival, remote) in peers.items():
             if other == address or now - arrival >= 0.5:
                 continue
-            if state[13] >> 8 != remote[13] >> 8:
+            if (state[13] ^ remote[13]) & 0x300:
                 if not mismatch_reported:
                     print("Multiplicateurs differents. Relancez les deux jeux avec la meme valeur.", flush=True)
                     mismatch_reported = True

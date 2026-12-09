@@ -30,7 +30,7 @@ const AppearPoint* mansionAppearPoints(int* count);
 // Queues a warp through the game's own map change (the event script WARP command's path):
 // applied by the scene manager once the game scene is idle. appearPoint picks the Luigi
 // spawn in map 2 (0 = the map's default).
-void requestWarp(int map, int appearPoint = 0);
+void requestWarp(int map, int appearPoint = 0, bool skipEntryEvents = true);
 bool inGameScene();  // the game scene is running (warps possible)
 int currentMap();
 void noteLuigi(unsigned guestActor);  // from Luigi's per-frame update (hidden_mansion_hooks.cpp)

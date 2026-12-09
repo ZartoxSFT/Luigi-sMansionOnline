@@ -154,6 +154,7 @@ HLE(fn_800B9488) {
         }
     }
     if (coop::fixes()) coop::onLuigiHealth(c);  // 2-player co-op: a downed player is revived by the partner
+    if (online::enabled()) online::onLuigiHealth(c);
     callOriginal(c, "fn_800B9488");
 }
 
@@ -240,6 +241,8 @@ void callLuigiMessage(Ctx& c) {
         wr16(luigi + 0xFC, u32(scaleDown(hpOrig, k)) & 0xFFFF);
     }
     callOriginal(c, "fn_800AEEA8");
+    if (id == 34 && c.r[3] && inMem1(data) && inMem1(data + 0x88))
+        online::keySpent(luigi, rd8(data + 0x88));
     if (rank) wr16(luigi + 0xFC, u32(hpOrig) & 0xFFFF);
     if (field) wr32(field, fieldOrig);
     // 59: leaving the map, health and maximum were copied into the record: store them in
