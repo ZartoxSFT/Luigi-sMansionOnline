@@ -49,7 +49,7 @@ u32 peerColor = 0x1000000; // original texture
 struct Marker {
     char name[17]{};
     float dx{}, dz{}, height{}, x{}, y{};
-    bool onScreen{}, active{}, onGuide{}, sameMap{}, down{}, canRevive{};
+    bool onScreen{}, active{}, onGuide{}, guideHeadDrawn{}, sameMap{}, down{}, canRevive{};
     float guideX{}, guideY{};
     std::array<float, 3> world{};
     std::chrono::steady_clock::time_point guideTime{};
@@ -119,11 +119,15 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
             ghost.eliteChecked = true;
             const u32 map = rd32(VA(0x804D80C8));
             const u32 seed = eliteHash(map * 0x9e3779b9u ^ ghost.type * 0x85ebca6bu ^ ghost.row);
-            if (hp < 99 && seed % 5 == 0) {
+            constexpr u32 kEliteChancePercent = 50;
+            if (hp < 99 && seed % 100 < kEliteChancePercent) {
                 ghost.hue = float(seed >> 16) / 65536.0f;
                 const u32 increased = std::min(99u, hp + (hp + 1) / 2);
                 wr16(actor + 0xfc, increased);
                 wr32(thought + 0x89c, increased);
+                if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+                    log("[online] elite ghost: map %u room %u row %u HP %u -> %u",
+                        map, ghost.room, ghost.row, hp, increased);
             }
         }
     }
@@ -294,6 +298,7 @@ void guideMapView(u32 viewMatrix) {
     std::lock_guard lock(markerMutex);
     if (!marker.active || std::chrono::steady_clock::now() - marker.time > std::chrono::milliseconds(500)) return;
     const auto now = std::chrono::steady_clock::now();
+    marker.guideHeadDrawn = false;
     const bool wasOnGuide = marker.onGuide && now - marker.guideTime < std::chrono::milliseconds(150);
     marker.guideTime = now;
     if (!marker.sameMap || std::abs(marker.height) >= 500) {
@@ -313,6 +318,48 @@ void guideMapView(u32 viewMatrix) {
     if (projected && !wasOnGuide)
         log("[online] guide map marker at %.3f, %.3f", marker.guideX, marker.guideY);
     marker.onGuide = projected;
+}
+
+bool guideHeadModel(u32 model) {
+    if (!insideGuideDraw || !gu::inMem1(model) || ver::jpn()) return false;
+    // The guide archive keeps Luigi's head as its second move object.
+    const u32 guide = rd32(ver::pal() ? 0x804c59dc : 0x804d830c);
+    return gu::inMem1(guide) && model == guide + 0x318;
+}
+
+u32 swapGuideHeadMatrices(u32 model) {
+    constexpr u32 kMatrixBytes = 0x30, kMaxHeadNodes = 64;
+    std::lock_guard lock(markerMutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (!marker.active || !marker.onGuide || !marker.sameMap || marker.peerCutscene || marker.guideHeadDrawn ||
+        now - marker.time >= std::chrono::milliseconds(500) ||
+        now - marker.guideTime >= std::chrono::milliseconds(150)) return 0;
+    const u32 count = rd32(model + 0x30c);
+    const u32 original = rd32(model + 0x128);
+    if (!count || count > kMaxHeadNodes || !gu::inMem1(original) ||
+        !gu::inMem1(original + count * kMatrixBytes - 1)) return 0;
+    static const u32 remote = hleAlloc(kMaxHeadNodes * kMatrixBytes, 32);
+    if (!remote) return 0;
+    // Copy the native animated head pose. Its matrices use the map's
+    // tenth-scale world coordinates, before the mirrored view is applied.
+    const u32 localPosition = ver::pal() ? 0x803ba498 : 0x803cd138;
+    std::memcpy(hostp(remote), hostp(original), count * kMatrixBytes);
+    for (u32 axis = 0; axis < 3; ++axis) {
+        const float delta = 0.1f * (marker.world[axis] - gu::rdf(localPosition + 4 * axis));
+        if (!std::isfinite(delta)) return 0;
+        for (u32 node = 0; node < count; ++node) {
+            const u32 translation = remote + node * kMatrixBytes + axis * 0x10 + 0xc;
+            gu::wrf(translation, gu::rdf(translation) + delta);
+        }
+    }
+    wr32(model + 0x128, remote);
+    marker.guideHeadDrawn = true;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        log("[online] guide map drew the partner's Luigi head (%u nodes)", count);
+    }
+    return original;
 }
 
 const char* mansionRoomTitle(u32 id) {
@@ -355,9 +402,16 @@ void drawMarkers() {
     const bool guide = std::chrono::steady_clock::now() - m.guideTime < std::chrono::milliseconds(150);
     if (guide && m.sameMap && m.onGuide && !m.peerCutscene) {
         const ImVec2 point(viewport->Pos.x + m.guideX * viewport->Size.x, viewport->Pos.y + m.guideY * viewport->Size.y);
-        draw->AddCircleFilled(point, 6, color);
-        draw->AddCircle(point, 6, IM_COL32_WHITE);
-        draw->AddText(ImVec2(point.x + 8, point.y - unit / 2), IM_COL32_WHITE, m.name);
+        if (m.guideHeadDrawn) {
+            const ImVec2 size = ImGui::CalcTextSize(m.name);
+            const ImVec2 pos(point.x - size.x / 2, point.y + unit * 0.75f);
+            draw->AddText(ImVec2(pos.x + 1, pos.y + 1), IM_COL32_BLACK, m.name);
+            draw->AddText(pos, IM_COL32_WHITE, m.name);
+        } else {
+            draw->AddCircleFilled(point, 6, color);
+            draw->AddCircle(point, 6, IM_COL32_WHITE);
+            draw->AddText(ImVec2(point.x + 8, point.y - unit / 2), IM_COL32_WHITE, m.name);
+        }
         return;
     }
     if (guide || !m.sameMap || m.peerCutscene) {
@@ -846,6 +900,7 @@ public:
             }
             std::lock_guard lock(markerMutex);
             m.onGuide = marker.onGuide;
+            m.guideHeadDrawn = marker.guideHeadDrawn;
             m.guideX = marker.guideX;
             m.guideY = marker.guideY;
             m.guideTime = marker.guideTime;

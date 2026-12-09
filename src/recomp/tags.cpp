@@ -382,17 +382,34 @@ HLE(fn_800581E8) {
 // --- map rooms and furniture (bin models) ---------------------------------------------------------
 // fn_80015CF4(model, node matrices, pass, ...): rooms (fn_8001798C: no matrices) are map
 // geometry; inside a furniture scope (fn_8001F098 / fn_8001F138(object)) the model is an object.
-HLE(fn_8001F098) {
+static void drawMapObject(Ctx& c, const char* hook, u32 tag) {
     registerSiteTags();
     ObjectDepth d;
-    TagScope t(TagCat::Object, c.r[3], 0x1F098);
-    callOriginal(c, "fn_8001F098");
+    const u32 model = c.r[3];
+    if (!online::guideHeadModel(model)) {
+        TagScope t(TagCat::Object, model, tag);
+        callOriginal(c, hook);
+        return;
+    }
+    const Ctx entry = c;
+    {
+        TagScope t(TagCat::Object, model, tag);
+        callOriginal(c, hook);
+    }
+    const u32 original = online::swapGuideHeadMatrices(model);
+    if (!original) return;
+    const Ctx result = c;
+    c = entry;
+    {
+        TagScope peer(TagCat::Object, model, tag, 1);
+        callOriginal(c, hook);
+    }
+    wr32(model + 0x128, original);
+    c = result;
 }
+HLE(fn_8001F098) { drawMapObject(c, "fn_8001F098", 0x1F098); }
 HLE(fn_8001F138) {
-    registerSiteTags();
-    ObjectDepth d;
-    TagScope t(TagCat::Object, c.r[3], 0x1F138);
-    callOriginal(c, "fn_8001F138");
+    drawMapObject(c, "fn_8001F138", 0x1F138);
 }
 HLE(fn_80015CF4) {
     registerSiteTags();

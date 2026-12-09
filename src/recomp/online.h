@@ -20,6 +20,8 @@ bool holdBossIntro(u32 map, u32 event);
 void drawMarkers();
 void drawGuideMap(Ctx& c, const char* hook);
 void guideMapView(u32 viewMatrix);
+bool guideHeadModel(u32 model);
+u32 swapGuideHeadMatrices(u32 model);
 bool projectGuidePoint(const float view[3], float& x, float& y);
 bool remoteModel(u32 model);
 extern thread_local bool drawingRemote;
