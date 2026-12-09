@@ -170,7 +170,7 @@ HLE(update__13EnemyStrategyFv) {
 int smallGhostCount() {
     static const int count = [] {
         const char* value = std::getenv("LM_SMALL_GHOST_COUNT");
-        return value ? std::clamp(std::atoi(value), 1, 3) : 1;
+        return value ? std::clamp(std::atoi(value), 1, 4) : 1;
     }();
     return enabled() ? count : 1;
 }

@@ -4,7 +4,7 @@ param(
     [string]$Mode = 'Menu',
     [string]$Server,
     [string]$PlayerName,
-    [ValidateRange(1, 3)]
+    [ValidateRange(1, 4)]
     [int]$GhostCount = 1
 )
 
@@ -48,7 +48,7 @@ if ($Mode -in 'Host', 'Join') {
     }
     if ($interactive -and !$PSBoundParameters.ContainsKey('GhostCount')) {
         $choice = Read-Host 'Multiplicateur de petits fantomes, identique sur les deux PC [1]'
-        if ($choice -and $choice -notmatch '^[123]$') { throw 'Choisis 1, 2 ou 3.' }
+        if ($choice -and $choice -notmatch '^[1-4]$') { throw 'Choisis 1, 2, 3 ou 4.' }
         if ($choice) { $GhostCount = [int]$choice }
     }
 }

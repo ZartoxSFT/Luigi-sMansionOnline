@@ -157,8 +157,6 @@ def serve(server):
         state = PACKET.unpack(data)
         if state[0] != b"LMP4" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
-        if (state[13] >> 8) & 3 == 3:
-            continue
         if address not in peers and len(peers) >= 2:
             continue
         previous = peers.get(address)
