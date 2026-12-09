@@ -31,6 +31,7 @@
 // the room and actors are drawn) and handed to recomp::submitExtraLights (enhanced_lighting.cpp),
 // which sends them to Aurora for that frame; a frame without the game scene has none.
 #include "recomp/ghost_lights.h"
+#include "recomp/online.h"
 
 #include "recomp/coop.h"
 
@@ -394,6 +395,7 @@ void update(Ctx& c) {
         const bool passDrawn = dr != sDrawn.end() && dr->second.frame + 1 == sFrame;
         if (!passDrawn) drawn = false;
         const float alpha = passDrawn ? std::min(float(rd8(a + kActAlpha)), float(dr->second.alpha)) / 255.0f : 0.0f;
+        if (drawn && alpha > 0) online::registerSoloTestGhost(tr.thought);
         const u32 pb = paramBase(type);
         const int hp = s16(rd16(a + kActHp));
         const int maxHp = pb ? int(rd32(pb + kParamLife)) : 0;

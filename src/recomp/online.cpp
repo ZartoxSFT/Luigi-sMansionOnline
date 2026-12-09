@@ -70,7 +70,7 @@ struct SharedGhost {
     u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
     float hue = -1.0f;
     unsigned aiTicks{};
-    bool eliteChecked{};
+    bool eliteChecked{}, localTest{};
     bool captured{}, acknowledged{}, pendingFinish{};
     bool rewardRequested{}, rewardGranted{};
     std::array<u32,3> position{};
@@ -138,7 +138,7 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
 bool eliteHue(u32 actor, float& hue) {
     if (!relay() || !ver::pal() || !gu::inMem1(actor)) return false;
     for (const auto& [pool, ghost] : ghosts) {
-        if (ghost.actor != actor || ghost.hue < 0 || rd32(pool) != ghost.thought ||
+        if (ghost.actor != actor || ghost.hue < 0 || (!ghost.localTest && rd32(pool) != ghost.thought) ||
             rd32(ghost.thought + 0x808) != actor) continue;
         hue = ghost.hue;
         return true;
@@ -153,11 +153,15 @@ HLE(update__13EnemyStrategyFv) {
     const u32 thought = rd32(strategy + 4);
     if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy ||
         rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
-    const auto it = ghosts.find(rd32(thought + 0x80c));
+    auto it = ghosts.find(rd32(thought + 0x80c));
+    if (it == ghosts.end()) {
+        registerSoloTestGhost(thought);
+        it = ghosts.find(thought);
+    }
     if (it == ghosts.end()) return;
     auto& ghost = it->second;
     if (ghost.thought != thought || ghost.hue < 0 || ghost.captured ||
-        rd32(it->first) != thought || rd32(thought + 0x808) != ghost.actor ||
+        (!ghost.localTest && rd32(it->first) != thought) || rd32(thought + 0x808) != ghost.actor ||
         rd16(ghost.actor + 0xfc) == 0 || ++ghost.aiTicks % 3 != 0) return;
     // Let the native strategy see each timer value and run each transition
     // exactly once. The tug-of-war remains on the original cadence.
@@ -183,6 +187,32 @@ void resetGhosts() {
     sentCandles = {};
     receivedCandles = {};
     chests.clear();
+}
+
+void registerSoloTestGhost(u32 thought) {
+    static const bool test = std::getenv("LM_SOLO_ELITE_TEST") != nullptr;
+    if (!test || !relay() || !ver::pal() || !gu::inMem1(thought)) return;
+    const u32 pool = rd32(thought + 0x80c);
+    if (ghosts.contains(pool)) return;
+    const u32 actor = rd32(thought + 0x808);
+    if (!gu::inMem1(actor) || !gu::inMem1(coop::cachedPlayer(0))) return;
+    if (auto existing = ghosts.find(thought); existing != ghosts.end()) {
+        if (existing->second.actor == actor) return;
+        ghosts.erase(existing);
+    }
+    const u32 type = rd32(actor + 0x3c);
+    if (type >= 0x29c8 / 0x1c) return;
+    const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
+    if (!gu::inMem1(name)) return;
+    const std::string_view species(gstr(name));
+    if (species != "yapoo1" && species != "topoo1") return;
+    const s16 hp = s16(rd16(actor + 0xfc));
+    if (hp < 2 || hp >= 99) return;
+    // Generator-spawned ghosts lack a shared placement ID. For an explicit
+    // solo test, the local thought address can seed the elite roll.
+    auto& ghost = ghosts.emplace(thought, SharedGhost{type, thought}).first->second;
+    ghost.localTest = true;
+    bindGhostActor(ghost, thought);
 }
 
 void ghostPlaced(u32 pool, u32 type, u32 row) {
@@ -254,7 +284,7 @@ HLE(fn_800E83A0__14unkEnCharacterFv) {
     if (relay() && gu::inMem1(thought)) {
         if (thought == completingRemoteThought) return;
         const auto it = ghosts.find(rd32(thought + 0x80c));
-        if (it != ghosts.end() && it->second.captured && it->second.thought == thought) {
+        if (it != ghosts.end() && !it->second.localTest && it->second.captured && it->second.thought == thought) {
             if (!it->second.acknowledged) it->second.rewardRequested = true;
             return;
         }
@@ -670,7 +700,7 @@ public:
                     send(socket_, reinterpret_cast<const char*>(voice.data()), sizeof(voice), 0);
                 }
                 for (auto& [pool, ghost] : ghosts) {
-                    if (ghost.acknowledged) continue;
+                    if (ghost.acknowledged || ghost.localTest) continue;
                     if (!ghost.captured && !bindGhostActor(ghost, rd32(pool))) continue;
                     if (!ghost.actor || ghost.room != room) continue;
                     if (!ghost.captured) {

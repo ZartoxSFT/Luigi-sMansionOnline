@@ -9,6 +9,7 @@ bool enabled();
 int smallGhostCount();
 void resetGhosts();
 void ghostPlaced(u32 pool, u32 type, u32 row);
+void registerSoloTestGhost(u32 thought);
 void ghostEvent(u32 thought, u32 message);
 void elementHit(u32 thought, u32 message);
 bool eliteHue(u32 actor, float& hue);
