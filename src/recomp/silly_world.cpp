@@ -5,6 +5,7 @@
 #include "recomp/enhanced_lighting.h"
 #include "recomp/guest_util.h"
 #include "recomp/hle.h"
+#include "recomp/online.h"
 #include "recomp/runtime.h"
 #include "recomp/skip.h"
 #include "recomp/unused2.h"
@@ -268,13 +269,18 @@ float ghostHue(u32 actor) { return float(hashU32(actor * 0x9E3779B1u ^ rd32(acto
 // colour cycle, offset by its own (shuffle) hue, so a room of ghosts is a dance floor rather than
 // one colour; with Colour shuffle alone each ghost keeps its hue.
 bool shuffleOn(u32 actor) {
-    return (cfg().ghostColorShuffle || cfg().disco) && gu::inMem1(actor) && isGhostType(rd32(actor + 0x3C));
+    float elite = 0;
+    return online::eliteHue(actor, elite) ||
+           ((cfg().ghostColorShuffle || cfg().disco) && gu::inMem1(actor) && isGhostType(rd32(actor + 0x3C)));
 }
 
 // Disco clock: game frames (the colour changes at the game rate; slow enough not to step visibly).
 u32 sDiscoFrames = 0;
 float discoHue() { return float(sDiscoFrames) / 300.0f * std::clamp(cfg().discoSpeed, 0.1f, 5.0f); }
-float ghostColor(u32 actor) { return ghostHue(actor) + (cfg().disco ? discoHue() : 0.0f); }
+float ghostColor(u32 actor) {
+    float elite = 0;
+    return online::eliteHue(actor, elite) ? elite : ghostHue(actor) + (cfg().disco ? discoHue() : 0.0f);
+}
 
 // ---- Luigi's voice ---------------------------------------------------------------------------
 // Luigi's voice clips are sound effects of their own (JAI SE ids, LM_SW_SE_LOG lists every start):

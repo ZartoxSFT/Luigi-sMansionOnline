@@ -10,6 +10,8 @@ int smallGhostCount();
 void resetGhosts();
 void ghostPlaced(u32 pool, u32 type, u32 row);
 void ghostEvent(u32 thought, u32 message);
+void elementHit(u32 thought, u32 message);
+bool eliteHue(u32 actor, float& hue);
 void pad(PADStatus* pads);
 void onLuigiHealth(Ctx& c);
 void keySpent(u32 actor, u32 key);

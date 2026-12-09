@@ -362,6 +362,7 @@ HLE(fn_800C0F08) {
     if (inMem1(self)) ghostlights::onCharacterEvent(rd32(self + 0x808), msg, self, c.r[4]);  // ghost_lights.cpp
     if (msg == 2 && inMem1(self)) enh::onGhostInBeam(rd32(self + 0x808));  // realistic flashlight flare
     callOriginal(c, "fn_800C0F08");
+    if (c.r[3] && msg >= 13 && msg <= 18) online::elementHit(self, msg);
     if (msg == 21 && inMem1(self) && ghostlights::testForceLit(rd32(self + 0x808))) c.r[3] = 1;  // LM_GHOST_HUNT_BEAM
     if ((msg != 6 && msg != 7) || !inMem1(self)) return;
     const u32 actor = rd32(self + 0x808);

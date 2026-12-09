@@ -68,17 +68,43 @@ bool localDowned();
 namespace {
 struct SharedGhost {
     u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
+    float hue = -1.0f;
+    unsigned aiTicks{};
+    bool eliteChecked{};
     bool captured{}, acknowledged{}, pendingFinish{};
     bool rewardRequested{}, rewardGranted{};
     std::array<u32,3> position{};
 };
 std::map<u32, SharedGhost> ghosts; // Local pool record to stable map placement.
 u32 completingRemoteThought = 0;
+struct Placement { u32 type, row; };
+std::map<u32, Placement> placements;
+struct ElementHit {
+    u32 ticket{}, map{}, room{}, type{}, row{}, message{};
+    std::chrono::steady_clock::time_point time{};
+};
+std::array<ElementHit, 12> sentHits{}, receivedHits{};
+unsigned nextSentHit{}, nextReceivedHit{};
+bool replayingElement = false;
+struct CandleChange {
+    u32 ticket{}, map{}, room{}, state{};
+    std::array<u32, 3> position{};
+    std::chrono::steady_clock::time_point time{};
+    bool applied{};
+};
+std::array<CandleChange, 12> sentCandles{}, receivedCandles{};
+unsigned nextSentCandle{}, nextReceivedCandle{};
 struct Chest {
     u32 thought, actor, room;
     bool opened;
 };
 std::map<u32, Chest> chests;
+
+u32 eliteHash(u32 value) {
+    value = (value ^ (value >> 16)) * 0x7feb352du;
+    value = (value ^ (value >> 15)) * 0x846ca68bu;
+    return value ^ (value >> 16);
+}
 
 bool bindGhostActor(SharedGhost& ghost, u32 thought) {
     if (!gu::inMem1(thought)) return false;
@@ -87,8 +113,54 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
     ghost.actor = actor;
     ghost.thought = thought;
     ghost.room = rd8(actor + 0xb4);
+    if (ver::pal() && !ghost.eliteChecked) {
+        const u32 hp = rd16(actor + 0xfc);
+        if (hp > 0) {
+            ghost.eliteChecked = true;
+            const u32 map = rd32(VA(0x804D80C8));
+            const u32 seed = eliteHash(map * 0x9e3779b9u ^ ghost.type * 0x85ebca6bu ^ ghost.row);
+            if (hp < 99 && seed % 5 == 0) {
+                ghost.hue = float(seed >> 16) / 65536.0f;
+                const u32 increased = std::min(99u, hp + (hp + 1) / 2);
+                wr16(actor + 0xfc, increased);
+                wr32(thought + 0x89c, increased);
+            }
+        }
+    }
     return true;
 }
+}
+
+bool eliteHue(u32 actor, float& hue) {
+    if (!relay() || !ver::pal() || !gu::inMem1(actor)) return false;
+    for (const auto& [pool, ghost] : ghosts) {
+        if (ghost.actor != actor || ghost.hue < 0 || rd32(pool) != ghost.thought ||
+            rd32(ghost.thought + 0x808) != actor) continue;
+        hue = ghost.hue;
+        return true;
+    }
+    return false;
+}
+
+HLE(update__13EnemyStrategyFv) {
+    const u32 strategy = c.r[3];
+    callOriginal(c, "update__13EnemyStrategyFv");
+    if (!relay() || !ver::pal() || !gu::inMem1(strategy)) return;
+    const u32 thought = rd32(strategy + 4);
+    if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy ||
+        rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
+    const auto it = ghosts.find(rd32(thought + 0x80c));
+    if (it == ghosts.end()) return;
+    auto& ghost = it->second;
+    if (ghost.thought != thought || ghost.hue < 0 || ghost.captured ||
+        rd32(it->first) != thought || rd32(thought + 0x808) != ghost.actor ||
+        rd16(ghost.actor + 0xfc) == 0 || ++ghost.aiTicks % 3 != 0) return;
+    // Let the native strategy see each timer value and run each transition
+    // exactly once. The tug-of-war remains on the original cadence.
+    const Ctx after = c;
+    c.r[3] = strategy;
+    callOriginal(c, "update__13EnemyStrategyFv");
+    c = after;
 }
 
 int smallGhostCount() {
@@ -101,13 +173,20 @@ int smallGhostCount() {
 
 void resetGhosts() {
     ghosts.clear();
+    placements.clear();
+    sentHits = {};
+    receivedHits = {};
+    sentCandles = {};
+    receivedCandles = {};
     chests.clear();
 }
 
 void ghostPlaced(u32 pool, u32 type, u32 row) {
     if (!relay()) return;
     ghosts.erase(pool); // The game recycles pool records.
+    placements.erase(pool);
     if (type >= 0x29c8 / 0x1c) return;
+    if (row < 65536 && type > 1) placements.insert_or_assign(pool, Placement{type, row});
     const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
     if (!gu::inMem1(name)) return;
     const std::string_view species(gstr(name));
@@ -119,6 +198,33 @@ void ghostPlaced(u32 pool, u32 type, u32 row) {
     // Factory setup can already have emitted the initial EnThought messages
     // before returning this pool record.
     bindGhostActor(ghost, rd32(pool));
+}
+
+void elementHit(u32 thought, u32 message) {
+    if (!relay() || !ver::pal() || replayingElement || message < 13 || message > 18 || !gu::inMem1(thought)) return;
+    const u32 pool = rd32(thought + 0x80c);
+    const auto placement = placements.find(pool);
+    const u32 local = coop::cachedPlayer(0);
+    const u32 actor = rd32(thought + 0x808);
+    if (placement == placements.end() || rd32(pool) != thought || !gu::inMem1(local) ||
+        !gu::inMem1(actor) || rd32(actor + 0x3c) != placement->second.type ||
+        rd8(local + 0xb4) != rd8(actor + 0xb4)) return;
+    constexpr u32 modes[]{2, 4, 3};
+    const u32 mode = modes[(message - 13) % 3];
+    if (rd32(local + 0x1184) != mode ||
+        (message <= 15 && rd32(local + 0x1180) != mode)) return;
+    if (std::hypot(gu::rdf(local + 0x44) - gu::rdf(actor + 0x44),
+                   gu::rdf(local + 0x48) - gu::rdf(actor + 0x48),
+                   gu::rdf(local + 0x4c) - gu::rdf(actor + 0x4c)) > 1600.f) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto [type, row] = placement->second;
+    const u32 room = rd8(actor + 0xb4), map = rd32(VA(0x804D80C8));
+    for (const auto& hit : sentHits)
+        if (hit.map == map && hit.room == room && hit.type == type && hit.row == row &&
+            hit.message == message && now - hit.time < std::chrono::milliseconds(170)) return;
+    const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+    const u32 slot = nextSentHit++ % sentHits.size();
+    sentHits[slot] = {eliteHash(u32(stamp) + nextSentHit) | 1, map, room, type, row, message, now};
 }
 
 void ghostEvent(u32 thought, u32 message) {
@@ -320,6 +426,7 @@ constexpr u32 kReviveOffer = 0x1000;
 constexpr u32 kSuctionKnown = 0x2000;
 constexpr u32 kSuctionActive = 0x4000;
 constexpr u32 kNozzleAim = 0x8000;
+constexpr u32 kSprayingElement = 0x8;
 constexpr u16 kActionButtons = PAD_TRIGGER_L | PAD_TRIGGER_R | PAD_TRIGGER_Z | PAD_BUTTON_B;
 constexpr auto kReviveWindow = std::chrono::seconds(8);
 constexpr float kReviveDistance = 350.0f;
@@ -332,8 +439,16 @@ constexpr u32 kKeyReport = 0x4c4d4b31; // LMK1
 constexpr u32 kKeyReply = 0x4c4d5531; // LMU1
 constexpr u32 kBossReport = 0x4c4d4231; // LMB1
 constexpr u32 kBossReply = 0x4c4d5631; // LMV1
+constexpr u32 kVoiceReport = 0x4c4d564f; // LMVO
+constexpr u32 kVoiceReply = 0x4c4d5650; // LMVP
+constexpr u32 kElementReport = 0x4c4d4531; // LME1
+constexpr u32 kElementReply = 0x4c4d4532; // LME2
+constexpr u32 kCandleReport = 0x4c4d4631; // LMF1
+constexpr u32 kCandleReply = 0x4c4d4632; // LMF2
+bool replayingVoice = false;
 using Packet = std::array<u32, 17>;
 using KeyBits = std::array<u32, 8>;
+bool luigiVoice(u32 id) { return id >= 0x2800 && id <= 0x28ff; }
 
 // PAL's arena eventinfo invokes the native post-fight event when its flag goes on.
 struct BossEvent { u32 map, intro, defeatedFlag; };
@@ -450,16 +565,19 @@ public:
                 packet[16] = (rd16(local + 0x792) & 0x06) | (u32(smallGhostCount() - 1) << 8);
                 const u32 element = rd32(local + kLuigiElement);
                 if (element >= 1 && element <= 4) packet[16] |= element << kElementShift;
+                const u32 mode = rd32(local + 0x1180);
+                if (mode >= 2 && mode <= 4) packet[16] |= kSprayingElement;
                 if (!advertise) packet[16] |= kPeerInCutscene;
                 packet[16] |= kReviveSupported | kSuctionKnown;
                 if (gu::inMem1(rd32(local + 0x80C + 0xA8))) packet[16] |= kSuctionActive;
                 bool aimValid = false;
-                if (ver::pal() && (packet[16] & kSuctionActive))
+                if (ver::pal() && (packet[16] & (kSuctionActive | kSprayingElement)))
                     packet[14] |= u32(encodeAim(local, aimValid)) << 16;
                 if (aimValid) packet[16] |= kNozzleAim;
                 const bool down = downSince_ != Clock::time_point{};
                 if (down) {
-                    packet[16] = (packet[16] & ~(kNozzleAim | kSuctionActive)) | kDowned | (downToken_ << 16);
+                    packet[16] = (packet[16] & ~(kNozzleAim | kSuctionActive | kSprayingElement)) |
+                                 kDowned | (downToken_ << 16);
                     packet[14] = packet[15] = 0;
                 }
                 else if (canReachPeer(map, local, now) && (latest_[16] & kDowned) &&
@@ -475,6 +593,28 @@ public:
             for (auto& field : packet) field = htonl(field);
             send(socket_, reinterpret_cast<const char*>(packet.data()), relay() ? sizeof(packet) : 36, 0);
             if (relay()) {
+                if (advertise) for (const auto& hit : sentHits) {
+                    if (!hit.ticket || hit.map != map || hit.room != room ||
+                        now - hit.time >= std::chrono::milliseconds(150)) continue;
+                    std::array<u32, 8> effect{kElementReport, sequence_, map, room,
+                                              hit.ticket, hit.type, hit.row, hit.message};
+                    for (auto& field : effect) field = htonl(field);
+                    send(socket_, reinterpret_cast<const char*>(effect.data()), sizeof(effect), 0);
+                }
+                if (advertise) for (const auto& candle : sentCandles) {
+                    if (!candle.ticket || candle.map != map || candle.room != room ||
+                        now - candle.time >= std::chrono::milliseconds(150)) continue;
+                    std::array<u32, 9> event{kCandleReport, sequence_, map, room, candle.ticket, candle.state,
+                                             candle.position[0], candle.position[1], candle.position[2]};
+                    for (auto& field : event) field = htonl(field);
+                    send(socket_, reinterpret_cast<const char*>(event.data()), sizeof(event), 0);
+                }
+                if (advertise && outgoingVoiceMap_ == map && outgoingVoiceRoom_ == room &&
+                    now - outgoingVoiceTime_ < std::chrono::milliseconds(240)) {
+                    std::array<u32, 6> voice{kVoiceReport, sequence_, map, room, outgoingVoiceTicket_, outgoingVoice_};
+                    for (auto& field : voice) field = htonl(field);
+                    send(socket_, reinterpret_cast<const char*>(voice.data()), sizeof(voice), 0);
+                }
                 for (auto& [pool, ghost] : ghosts) {
                     if (ghost.acknowledged) continue;
                     if (!ghost.captured && !bindGhostActor(ghost, rd32(pool))) continue;
@@ -543,6 +683,42 @@ public:
                     sharedRoom_ = packet[3];
                     sharedRoomFlags_ = packet[4];
                     lastRoomReply_ = now;
+                }
+                continue;
+            }
+            if (relay() && size == 24) {
+                for (int word = 0; word < 6; ++word) packet[word] = ntohl(packet[word]);
+                if (advertise && packet[0] == kVoiceReply && packet[2] == map &&
+                    packet[3] == rd8(local + 0xb4) && sequence_ - packet[1] <= 12 &&
+                    packet[4] && luigiVoice(packet[5]) &&
+                    std::find(recentVoiceTickets_.begin(), recentVoiceTickets_.end(), packet[4]) == recentVoiceTickets_.end()) {
+                    recentVoiceTickets_[nextVoiceTicket_++ % recentVoiceTickets_.size()] = packet[4];
+                    queuedVoice_ = packet[5];
+                }
+                continue;
+            }
+            if (relay() && size == 32) {
+                for (int word = 0; word < 8; ++word) packet[word] = ntohl(packet[word]);
+                if (advertise && packet[0] == kElementReply && packet[2] == map &&
+                    packet[3] == rd8(local + 0xb4) && sequence_ - packet[1] <= 12 &&
+                    packet[4] && packet[5] < 0x29c8 / 0x1c && packet[6] < 65536 &&
+                    packet[7] >= 13 && packet[7] <= 18 &&
+                    std::none_of(receivedHits.begin(), receivedHits.end(),
+                                 [&](const ElementHit& hit) { return hit.ticket == packet[4]; })) {
+                    receivedHits[nextReceivedHit++ % receivedHits.size()] =
+                        {packet[4], map, packet[3], packet[5], packet[6], packet[7], now};
+                }
+                continue;
+            }
+            if (relay() && size == 36) {
+                for (int word = 0; word < 9; ++word) packet[word] = ntohl(packet[word]);
+                if (advertise && packet[0] == kCandleReply && packet[2] == map &&
+                    packet[3] == rd8(local + 0xb4) && sequence_ - packet[1] <= 12 &&
+                    packet[4] && (packet[5] == 1 || packet[5] == 4) &&
+                    std::none_of(receivedCandles.begin(), receivedCandles.end(),
+                                 [&](const CandleChange& candle) { return candle.ticket == packet[4]; })) {
+                    receivedCandles[nextReceivedCandle++ % receivedCandles.size()] =
+                        {packet[4], map, packet[3], packet[5], {packet[6], packet[7], packet[8]}, now};
                 }
                 continue;
             }
@@ -660,6 +836,10 @@ public:
             remotePad.stickX=s8(latest_[14]>>8); remotePad.stickY=s8(latest_[14]);
             remotePad.substickX=s8(latest_[15]>>24); remotePad.substickY=s8(latest_[15]>>16);
             remotePad.triggerLeft=u8(latest_[15]>>8); remotePad.triggerRight=u8(latest_[15]);
+            if (latest_[16] & kSprayingElement) {
+                remotePad.button |= PAD_TRIGGER_L;
+                remotePad.triggerLeft = std::max<u8>(remotePad.triggerLeft, 180);
+            }
             if ((latest_[16] & (kSuctionKnown | kSuctionActive)) == kSuctionKnown) {
                 remotePad.button &= ~PAD_TRIGGER_R;
                 remotePad.triggerRight = 0;
@@ -708,6 +888,60 @@ public:
     }
 
     bool downed() const { return downSince_ != Clock::time_point{}; }
+
+    void recordVoice(u32 actor, u32 id) {
+        const auto now = Clock::now();
+        if (now - outgoingVoiceTime_ < std::chrono::milliseconds(150)) return;
+        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        outgoingVoiceTicket_ = u32(millis) | 1;
+        outgoingVoice_ = id;
+        outgoingVoiceMap_ = rd32(VA(0x804D80C8));
+        outgoingVoiceRoom_ = rd8(actor + 0xb4);
+        outgoingVoiceTime_ = now;
+    }
+
+    void playVoice(Ctx& c, u32 puppet, bool visible) {
+        const u32 id = queuedVoice_;
+        queuedVoice_ = 0;
+        const auto now = Clock::now();
+        if (!id || !visible || now - lastPlayedVoice_ < std::chrono::milliseconds(150)) return;
+        if (const u32 start = GU_SYM("fn_80189F78")) {
+            lastPlayedVoice_ = now;
+            replayingVoice = true;
+            gu::call(c, start, {id, puppet + 0x44, 0});
+            replayingVoice = false;
+        }
+    }
+
+    void playElementHits(Ctx& c, u32 map, u32 room) const {
+        const auto now = Clock::now();
+        const u32 dispatch = GU_SYM("fn_800C0F08");
+        if (!ver::pal() || !dispatch) return;
+        for (auto& hit : receivedHits) {
+            if (!hit.message || hit.map != map || hit.room != room ||
+                now - hit.time >= std::chrono::milliseconds(150)) continue;
+            u32 target = 0;
+            for (const auto& [pool, placement] : placements) {
+                if (placement.type != hit.type || placement.row != hit.row) continue;
+                const u32 thought = rd32(pool);
+                if (!gu::inMem1(thought) || rd32(thought + 0x80c) != pool) continue;
+                const u32 actor = rd32(thought + 0x808);
+                if (gu::inMem1(actor) && rd32(actor + 0x3c) == hit.type && rd8(actor + 0xb4) == room) {
+                    target = thought;
+                    break;
+                }
+            }
+            if (!target) continue;
+            static const u32 event = hleAlloc(0x40, 8);
+            if (!event) return;
+            std::memset(hostp(event), 0, 0x40);
+            wr32(event, hit.message);
+            hit.message = 0;
+            replayingElement = true;
+            gu::call(c, dispatch, {target, event});
+            replayingElement = false;
+        }
+    }
 
     bool holdBossIntro(u32 map, u32 event) {
         const auto now = Clock::now();
@@ -900,6 +1134,10 @@ private:
     Clock::time_point downSince_{};
     u32 downActor_{}, downToken_{};
     bool finishingDown_{};
+    u32 outgoingVoice_{}, outgoingVoiceMap_{}, outgoingVoiceRoom_{}, outgoingVoiceTicket_{}, queuedVoice_{};
+    Clock::time_point outgoingVoiceTime_{}, lastPlayedVoice_{};
+    std::array<u32, 8> recentVoiceTickets_{};
+    unsigned nextVoiceTicket_{};
     bool joinHeld_{};
     u32 defeatedBosses_{}, introMap_{}, introEvent_{};
     Clock::time_point introTime_{};
@@ -994,6 +1232,53 @@ HLE(fn_800BADB8) {
     callOriginal(c, "fn_800BADB8");
 }
 
+HLE(fn_80189F78) {
+#ifdef _WIN32
+    if (relay() && !replayingVoice && luigiVoice(c.r[3])) {
+        const u32 position = c.r[4];
+        const u32 local = coop::cachedPlayer(0);
+        const u32 puppet = coop::cachedPlayer(1);
+        if (local && position == local + 0x44) client().recordVoice(local, c.r[3]);
+        if (puppet && position == puppet + 0x44 && !c.r[5]) return;
+    }
+#endif
+    callOriginal(c, "fn_80189F78");
+}
+
+HLE(fn_80164140) {
+#ifdef _WIN32
+    const u32 candle = c.r[3];
+    if (relay() && gu::inMem1(candle)) {
+        const u32 room = rd8(candle + 0x20), map = rd32(VA(0x804D80C8));
+        const u32 local = coop::cachedPlayer(0), emitter = rd32(candle + 0x30);
+        if (gu::inMem1(local) && rd8(local + 0xb4) == room && gu::inMem1(emitter) &&
+            rd32(emitter + 0xc4) == candle) {
+            std::array<u32, 3> position{rd32(candle + 0x14), rd32(candle + 0x18), rd32(candle + 0x1c)};
+            const auto now = Clock::now();
+            u32 before = rd8(candle + 0x10);
+            for (auto& change : receivedCandles) {
+                if (!change.ticket || change.applied || change.map != map || change.room != room ||
+                    change.position != position || now - change.time >= std::chrono::milliseconds(200)) continue;
+                change.applied = true;
+                if (before < 1 || before > 4 || before == change.state) continue;
+                const u16 flags = rd16(emitter + 0xbe);
+                wr16(emitter + 0xbe, change.state == 1 ? flags | 2 : flags & ~2u);
+                wr8(candle + 0x10, change.state);
+                before = change.state;
+            }
+            callOriginal(c, "fn_80164140");
+            const u32 after = rd8(candle + 0x10);
+            if ((before == 3 && after == 4) || (before == 4 && after == 1)) {
+                const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+                const u32 slot = nextSentCandle++ % sentCandles.size();
+                sentCandles[slot] = {eliteHash(u32(stamp) + nextSentCandle) | 1, map, room, after, position, now};
+            }
+            return;
+        }
+    }
+#endif
+    callOriginal(c, "fn_80164140");
+}
 void onLuigiHealth([[maybe_unused]] Ctx& c) {
 #ifdef _WIN32
     if (!relay() || !livePeer || s16(c.r[4]) > 0 || c.r[3] != coop::cachedPlayer(0) ||
@@ -1038,6 +1323,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         const u32 room = rd8(local + 0xB4);
         grantCaptureRewards(c, room);
         finishRemoteCaptures(c, map, room);
+        client().playElementHits(c, map, room);
         client().applyRoomProgress(c, map, room);
         if (map == 2) client().applyKeys(c, local);
         client().applyBossProgress(map);
@@ -1052,6 +1338,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         client().applyPose(local, puppet);
         if (livePeer) client().applyAim(puppet);
     }
+    if (relay()) client().playVoice(c, puppet, livePeer);
     const u32 flags = rd32(puppet + 0x40) | kStop | kNoCollision | kNoShadow;
     wr32(puppet + 0x40, livePeer ? flags & ~(kHide | kStop) : show ? flags & ~kHide : flags | kHide);
     static bool equipmentLive_ = false;

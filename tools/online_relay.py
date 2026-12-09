@@ -13,6 +13,9 @@ GHOST_REPLY = int.from_bytes(b"LMR2", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
+VOICE = struct.Struct("!4sIIIII")
+ELEMENT = struct.Struct("!4sIIIIIII")
+CANDLE = struct.Struct("!4sIIIIIfff")
 
 
 def room_reply(ledger, data, pose):
@@ -45,6 +48,27 @@ def boss_reply(ledger, data, pose):
     settings = (pose[13] >> 8) & 3
     ledger[settings] = ledger.get(settings, 0) | defeated
     return BOSSES.pack(b"LMV1", seq, game_map, ledger[settings])
+
+
+def action_reply(data, sender, peer):
+    if (sender[2:4] != peer[2:4] or (sender[13] | peer[13]) & 0x80
+            or (sender[13] ^ peer[13]) & 0x300):
+        return
+    if len(data) == VOICE.size:
+        magic, seq, game_map, room, ticket, sound = VOICE.unpack(data)
+        if (magic == b"LMVO" and seq == sender[1] and (game_map, room) == sender[2:4]
+                and ticket and 0x2800 <= sound <= 0x28ff):
+            return VOICE.pack(b"LMVP", peer[1], game_map, room, ticket, sound)
+    elif len(data) == ELEMENT.size:
+        magic, seq, game_map, room, ticket, kind, row, message = ELEMENT.unpack(data)
+        if (magic == b"LME1" and seq == sender[1] and (game_map, room) == sender[2:4]
+                and ticket and 1 < kind < 0x29c8 // 0x1c and row < 65536 and 13 <= message <= 18):
+            return ELEMENT.pack(b"LME2", peer[1], game_map, room, ticket, kind, row, message)
+    elif len(data) == CANDLE.size:
+        magic, seq, game_map, room, ticket, state, x, y, z = CANDLE.unpack(data)
+        if (magic == b"LMF1" and seq == sender[1] and (game_map, room) == sender[2:4]
+                and ticket and state in (1, 4) and all(abs(v) <= 1_000_000 for v in (x, y, z))):
+            return CANDLE.pack(b"LMF2", peer[1], game_map, room, ticket, state, x, y, z)
 
 
 def ghost_reply(ledger, address, data, peers):
@@ -96,6 +120,14 @@ def serve(server):
             rooms.clear()
             keys.clear()
             bosses.clear()
+        if len(data) in (VOICE.size, ELEMENT.size, CANDLE.size):
+            if address in peers:
+                for other, (arrival, remote) in peers.items():
+                    if other != address and now - arrival < 0.5:
+                        response = action_reply(data, peers[address][1], remote)
+                        if response:
+                            server.sendto(response, other)
+            continue
         if len(data) == BOSSES.size:
             if address in peers:
                 response = boss_reply(bosses, data, peers[address][1])

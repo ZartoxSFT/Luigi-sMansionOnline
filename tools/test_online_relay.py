@@ -1,7 +1,10 @@
 import time
 import unittest
 
-from online_relay import BOSSES, GHOST, GHOST_UPDATE, KEYS, ROOM, boss_reply, ghost_reply, key_reply, room_reply
+from online_relay import (
+    BOSSES, CANDLE, ELEMENT, GHOST, GHOST_UPDATE, KEYS, ROOM, VOICE,
+    action_reply, boss_reply, ghost_reply, key_reply, room_reply,
+)
 
 
 class CaptureRewardTest(unittest.TestCase):
@@ -53,6 +56,19 @@ class SharedProgressTest(unittest.TestCase):
         boss_reply(ledger, BOSSES.pack(b"LMB1", 1, 10, 1), self.pose(1, 10))
         response = boss_reply(ledger, BOSSES.pack(b"LMB1", 2, 13, 2), self.pose(2, 13))
         self.assertEqual(BOSSES.unpack(response), (b"LMV1", 2, 13, 3))
+
+    def test_puppet_actions_route_only_to_the_same_room(self):
+        sender, peer = self.pose(2), self.pose(5)
+        voice = VOICE.pack(b"LMVO", 2, 2, 41, 12, 0x2810)
+        fire = ELEMENT.pack(b"LME1", 2, 2, 41, 13, 11, 93, 13)
+        candle = CANDLE.pack(b"LMF1", 2, 2, 41, 14, 4, 20, 10, 30)
+        self.assertEqual(VOICE.unpack(action_reply(voice, sender, peer))[:2], (b"LMVP", 5))
+        self.assertEqual(ELEMENT.unpack(action_reply(fire, sender, peer)), (b"LME2", 5, 2, 41, 13, 11, 93, 13))
+        self.assertEqual(CANDLE.unpack(action_reply(candle, sender, peer)), (b"LMF2", 5, 2, 41, 14, 4, 20, 10, 30))
+        self.assertIsNone(action_reply(voice, sender, self.pose(5, room=42)))
+        self.assertIsNone(action_reply(fire, sender, self.pose(5, flags=0x80)))
+        self.assertIsNone(action_reply(ELEMENT.pack(b"LME1", 2, 2, 41, 13, 11, 93, 19), sender, peer))
+        self.assertIsNone(action_reply(CANDLE.pack(b"LMF1", 2, 2, 41, 14, 1, float("nan"), 10, 30), sender, peer))
 
 
 if __name__ == "__main__":
