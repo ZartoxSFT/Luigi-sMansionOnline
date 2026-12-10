@@ -1,4 +1,4 @@
-"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP6)."""
+"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP7)."""
 from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
@@ -13,8 +13,8 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 
 
 GHOST = struct.Struct("!8I3f")
-GHOST_UPDATE = int.from_bytes(b"LMG4", "big")
-GHOST_REPLY = int.from_bytes(b"LMR4", "big")
+GHOST_UPDATE = int.from_bytes(b"LMG5", "big")
+GHOST_REPLY = int.from_bytes(b"LMR5", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
@@ -112,9 +112,9 @@ def action_reply(data, sender, peer):
 CAPTURED, OWNER, REWARD = 1, 2, 4
 SUCTION, BEAM, BODY, MAJOR, TARGET_PARTNER = 8, 16, 32, 64, 128
 COOPERATIVE_PULL = 1 << 24
-ARENA_BOSSES = {64, 213, 220, 221}
-CHAUNCEY_ATTACK, CHAUNCEY_PREVIOUS_MASK = 1 << 31, 31 << 25
-BOSS_ATTACK_BITS = CHAUNCEY_ATTACK | CHAUNCEY_PREVIOUS_MASK
+ARENA_PHASES = {(10, 64): 22, (13, 213): 8, (11, 220): 13, (9, 221): 5, (9, 230): 27}
+ARENA_ATTACK, ARENA_PREVIOUS_MASK = 1 << 31, 31 << 25
+BOSS_ATTACK_BITS = ARENA_ATTACK | ARENA_PREVIOUS_MASK
 COMBAT_BITS = SUCTION | BEAM | BODY | MAJOR | TARGET_PARTNER | 0x00FFFF00
 
 
@@ -135,7 +135,7 @@ def ghost_reply(ledger, address, data, peers):
     major = bool(combat & MAJOR)
     captured = bool(combat & CAPTURED)
     if (magic != GHOST_UPDATE or not 1 < kind < 0x29c8 // 0x1c or room > 255 or row >= 65536
-            or not 0 <= hp <= (32767 if major else 99) or (captured and kind in ARENA_BOSSES)
+            or not 0 <= hp <= (32767 if major else 99) or (captured and (game_map, kind) in ARENA_PHASES)
             or combat & ~(COMBAT_BITS | CAPTURED | BOSS_ATTACK_BITS)
             or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
@@ -143,9 +143,14 @@ def ghost_reply(ledger, address, data, peers):
         phase = (combat >> 16) & 255
         previous = (combat >> 25) & 31
         remaining = (combat >> 8) & 7
-        if (not combat & CHAUNCEY_ATTACK or not major or (game_map, kind, row) != (10, 64, 0x7fff)
-                or phase >= 23 or (previous >= 23 and previous != 31) or remaining > 5
-                or (remaining and phase != 8 and not (previous == 8 and phase in (9, 10)))):
+        max_phase = ARENA_PHASES.get((game_map, kind), -1)
+        volley_limit = 0
+        if kind == 64 and (phase == 8 or (previous == 8 and phase in (9, 10))):
+            volley_limit = 5
+        elif kind == 230 and (phase == 19 or previous == 19):
+            volley_limit = 3
+        if (not combat & ARENA_ATTACK or not major or row != 0x7fff or phase > max_phase
+                or (previous > max_phase and previous != 31) or remaining > volley_limit):
             return
     placement = game_map, room, kind, row
     key = ((pose[13] >> 8) & 3, *placement)
@@ -279,7 +284,7 @@ def serve(server, checkpoint):
         if len(data) != PACKET.size:
             continue
         state = PACKET.unpack(data)
-        if state[0] != b"LMP6" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
+        if state[0] != b"LMP7" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
         if address not in peers and len(peers) >= 2:
             continue

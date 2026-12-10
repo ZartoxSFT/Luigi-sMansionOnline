@@ -399,6 +399,8 @@ fn_8015745C pal
 fn_800BADB8 pal
 update__13EnemyStrategyFv pal
 update__22EnemyStrategyDecoratorFv pal
+palfn_8013CA84 pal  # Boolossus split predicate
+palfn_8009B2CC pal  # Bowser bomb release animation test
 fn_80189F78 pal
 fn_80164140 pal
 
