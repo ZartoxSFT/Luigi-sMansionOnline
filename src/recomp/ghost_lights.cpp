@@ -395,7 +395,7 @@ void update(Ctx& c) {
         const bool passDrawn = dr != sDrawn.end() && dr->second.frame + 1 == sFrame;
         if (!passDrawn) drawn = false;
         const float alpha = passDrawn ? std::min(float(rd8(a + kActAlpha)), float(dr->second.alpha)) / 255.0f : 0.0f;
-        if (drawn && alpha > 0) online::registerSoloTestGhost(tr.thought);
+        if (tr.thought) online::registerSoloTestGhost(tr.thought);
         const u32 pb = paramBase(type);
         const int hp = s16(rd16(a + kActHp));
         const int maxHp = pb ? int(rd32(pb + kParamLife)) : 0;

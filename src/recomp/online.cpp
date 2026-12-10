@@ -71,6 +71,7 @@ struct SharedGhost {
     float hue = -1.0f;
     unsigned aiTicks{};
     bool eliteChecked{}, localTest{};
+    std::chrono::steady_clock::time_point lastTestAppearance{};
     bool captured{}, acknowledged{}, pendingFinish{};
     bool rewardRequested{}, rewardGranted{};
     std::array<u32,3> position{};
@@ -197,7 +198,29 @@ void registerSoloTestGhost(u32 thought) {
     const u32 actor = rd32(thought + 0x808);
     if (!gu::inMem1(actor) || !gu::inMem1(coop::cachedPlayer(0))) return;
     if (auto existing = ghosts.find(thought); existing != ghosts.end()) {
-        if (existing->second.actor == actor) return;
+        if (existing->second.actor == actor) {
+            auto& ghost = existing->second;
+            const u32 strategy = rd32(thought + 0x800);
+            // Restart the native appearance if the teleported Anteroom
+            // encounter stalls in its entrance state again.
+            const auto now = std::chrono::steady_clock::now();
+            if (!ghost.captured && rd16(actor + 0xfc) > 0 && ghost.room == 42 && ghost.type == 11 &&
+                rd8(coop::cachedPlayer(0) + 0xb4) == ghost.room && gu::inMem1(strategy) &&
+                rd32(strategy) == 0x8034c764 && !gu::inMem1(rd32(strategy + 0x14))) {
+                const u16 state = rd16(strategy + 0xe);
+                if (rd16(strategy + 0xc) == 0xffff && state == 5 && rd8(actor + 0xe3) == 0 &&
+                    now - ghost.lastTestAppearance >= std::chrono::seconds(5)) {
+                    wr16(strategy + 0xc, 4);
+                    ghost.lastTestAppearance = now - std::chrono::seconds(3);
+                } else if (state == 4 && now - ghost.lastTestAppearance >= std::chrono::seconds(5) &&
+                           rd16(strategy + 0xc) == 0xffff && rd32(strategy + 0x10) >= 60) {
+                    wr16(strategy + 0xc, 5);
+                    ghost.lastTestAppearance = now;
+                    log("[online] solo test: started yellow ghost approach");
+                }
+            }
+            return;
+        }
         ghosts.erase(existing);
     }
     const u32 type = rd32(actor + 0x3c);
@@ -264,6 +287,7 @@ void elementHit(u32 thought, u32 message) {
 void ghostEvent(u32 thought, u32 message) {
     if (!gu::inMem1(thought)) return;
     auto it = ghosts.find(rd32(thought + 0x80c));
+    if (it == ghosts.end()) it = ghosts.find(thought);
     if (it == ghosts.end()) return;
     auto& ghost = it->second;
     if (!bindGhostActor(ghost, thought)) return;
