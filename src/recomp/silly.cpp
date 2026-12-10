@@ -40,6 +40,7 @@
 #include "recomp/unused2.h"
 
 #include <imgui.h>
+#include <dolphin/gx/GXEnum.h>
 
 #include <algorithm>
 #include <array>
@@ -595,31 +596,15 @@ Rgb recolor(Rgb c, unsigned target, float ref) {
     return {std::clamp(n.r, 0.0f, 255.0f), std::clamp(n.g, 0.0f, 255.0f), std::clamp(n.b, 0.0f, 255.0f)};
 }
 
-std::vector<u8> recolorTexture(const u8* src, const KnownTex& k, const port::SillyLuigiSettings& s) {
-    const u32 n = texBytes(k.mdlFmt, k.w, k.h);
-    std::vector<u8> out(src, src + n);
+template<class Paint>
+void paint565Texture(std::vector<u8>& out, bool cmpr, Paint apply) {
+    const u32 n = u32(out.size());
+    const u8* src = out.data();
     auto be16 = [](const u8* p) { return u16(p[0] << 8 | p[1]); };
     auto put16 = [](u8* p, u16 v) { p[0] = u8(v >> 8), p[1] = u8(v); };
-    // Mean brightness of each piece's colours (CMPR: block endpoints).
-    float sum[port::kSillyPieceCount] = {}, cnt[port::kSillyPieceCount] = {};
-    const u32 step = k.mdlFmt == 10 ? 8 : 2;
-    for (u32 o = 0; o < n; o += step)
-        for (u32 e = 0; e < (k.mdlFmt == 10 ? 2u : 1u); e++) {
-            const Rgb c = from565(be16(src + o + 2 * e));
-            const int p = classify(c, k.role);
-            if (p >= 0) sum[p] += luma(c), cnt[p] += 1.0f;
-        }
-    float ref[port::kSillyPieceCount];
-    for (int p = 0; p < port::kSillyPieceCount; p++) ref[p] = cnt[p] > 0 ? sum[p] / cnt[p] : 128.0f;
-    auto apply = [&](u16 v) -> u16 {
-        const Rgb c = from565(v);
-        const int p = classify(c, k.role);
-        if (p < 0 || !s.colorOn[p]) return v;
-        return to565(recolor(c, s.colorRgb[p], ref[p]));
-    };
-    if (k.mdlFmt == 7) {
+    if (!cmpr) {
         for (u32 o = 0; o < n; o += 2) put16(&out[o], apply(be16(src + o)));
-        return out;
+        return;
     }
     for (u32 o = 0; o < n; o += 8) {
         const u16 c0 = be16(src + o), c1 = be16(src + o + 2);
@@ -647,6 +632,30 @@ std::vector<u8> recolorTexture(const u8* src, const KnownTex& k, const port::Sil
         put16(&out[o + 2], n1);
         out[o + 4] = u8(idx >> 24), out[o + 5] = u8(idx >> 16), out[o + 6] = u8(idx >> 8), out[o + 7] = u8(idx);
     }
+}
+
+std::vector<u8> recolorTexture(const u8* src, const KnownTex& k, const port::SillyLuigiSettings& s) {
+    const u32 n = texBytes(k.mdlFmt, k.w, k.h);
+    std::vector<u8> out(src, src + n);
+    auto be16 = [](const u8* p) { return u16(p[0] << 8 | p[1]); };
+    // Mean brightness of each piece's colours (CMPR: block endpoints).
+    float sum[port::kSillyPieceCount] = {}, cnt[port::kSillyPieceCount] = {};
+    const u32 step = k.mdlFmt == 10 ? 8 : 2;
+    for (u32 o = 0; o < n; o += step)
+        for (u32 e = 0; e < (k.mdlFmt == 10 ? 2u : 1u); e++) {
+            const Rgb c = from565(be16(src + o + 2 * e));
+            const int p = classify(c, k.role);
+            if (p >= 0) sum[p] += luma(c), cnt[p] += 1.0f;
+        }
+    float ref[port::kSillyPieceCount];
+    for (int p = 0; p < port::kSillyPieceCount; p++) ref[p] = cnt[p] > 0 ? sum[p] / cnt[p] : 128.0f;
+    auto apply = [&](u16 v) -> u16 {
+        const Rgb c = from565(v);
+        const int p = classify(c, k.role);
+        if (p < 0 || !s.colorOn[p]) return v;
+        return to565(recolor(c, s.colorRgb[p], ref[p]));
+    };
+    paint565Texture(out, k.mdlFmt == 10, apply);
     return out;
 }
 
@@ -779,6 +788,31 @@ const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat, bool rem
     }
     r->second.lastFrame = frame;
     return r->second.data.data();
+}
+
+const void* eliteTexOverride(u32 image, u32 width, u32 height, u32 gxFormat, u32 color) {
+    const bool cmpr = gxFormat == GX_TF_CMPR;
+    if ((!cmpr && gxFormat != GX_TF_RGB565) || !inGuest(image) ||
+        width == 0 || width > 64 || height == 0 || height > 64) return nullptr;
+
+    const u32 size = texBytes(cmpr ? 10 : 7, width, height);
+    const u8* src = hostp(image);
+    const u64 signature = fnv(src, size);
+    static std::map<std::pair<u64, u32>, std::vector<u8>> textures;
+    const auto key = std::make_pair(signature, color | (gxFormat << 24));
+    auto [it, inserted] = textures.try_emplace(key);
+    if (inserted) {
+        it->second.assign(src, src + size);
+        paint565Texture(it->second, cmpr, [color](u16 v) {
+            const Rgb c = from565(v);
+            const float high = std::max({c.r, c.g, c.b}), low = std::min({c.r, c.g, c.b});
+            if (high - low < 24.0f) return v;  // leave the eyes and neutral details
+            return to565(recolor(c, color, 150.0f));
+        });
+        if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+            log("[online] elite body texture %08X %ux%u format %u color #%06X", image, width, height, gxFormat, color);
+    }
+    return it->second.data();
 }
 
 // ---- menu --------------------------------------------------------------------------------------

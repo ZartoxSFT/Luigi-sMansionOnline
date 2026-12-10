@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Solo', 'Join', 'Host', 'Bot', 'Ghost', 'Server')]
+    [ValidateSet('Menu', 'Solo', 'Elite', 'Join', 'Host', 'Bot', 'Ghost', 'Server')]
     [string]$Mode = 'Menu',
     [string]$Server,
     [string]$PlayerName,
@@ -18,12 +18,14 @@ if ($interactive) {
     Write-Host '3. Tester le bot'
     Write-Host '4. Rejouer ses mouvements avec le bot'
     Write-Host '5. Jouer en solo'
+    Write-Host '6. Tester les fantomes elites en solo (x4)'
     $Mode = switch (Read-Host 'Mode') {
         '1' { 'Join' }
         '2' { 'Host' }
         '3' { 'Bot' }
         '4' { 'Ghost' }
         '5' { 'Solo' }
+        '6' { 'Elite' }
         default { throw 'Choix invalide.' }
     }
 }
@@ -111,7 +113,7 @@ try {
     $gameStart.WorkingDirectory = Split-Path -Parent $gamePath
     $gameStart.UseShellExecute = $false
     $gameEnv = $gameStart.EnvironmentVariables
-    foreach ($key in 'LM_ONLINE_SERVER', 'LM_ONLINE_FAKE', 'LM_ONLINE_NAME', 'LM_SMALL_GHOST_COUNT') {
+    foreach ($key in 'LM_ONLINE_SERVER', 'LM_ONLINE_FAKE', 'LM_ONLINE_NAME', 'LM_SMALL_GHOST_COUNT', 'LM_SOLO_ELITE_TEST') {
         $gameEnv.Remove($key)
     }
     if ($Mode -in 'Host', 'Join') {
@@ -120,9 +122,14 @@ try {
         $gameEnv['LM_SMALL_GHOST_COUNT'] = [string]$GhostCount
     }
     if ($Mode -in 'Bot', 'Ghost') { $gameEnv['LM_ONLINE_FAKE'] = '1' }
+    if ($Mode -eq 'Elite') {
+        $gameEnv['LM_SOLO_ELITE_TEST'] = '1'
+        $gameEnv['LM_SMALL_GHOST_COUNT'] = if ($PSBoundParameters.ContainsKey('GhostCount')) { [string]$GhostCount } else { '4' }
+    }
 
-    if ($Mode -eq 'Join' -and [Net.IPAddress]::IsLoopback($address)) {
-        $profile = Join-Path $env:LOCALAPPDATA 'LuigisMansion-Online-Player2'
+    if ($Mode -eq 'Elite' -or ($Mode -eq 'Join' -and [Net.IPAddress]::IsLoopback($address))) {
+        $profileName = if ($Mode -eq 'Elite') { 'LuigisMansion-EliteTest' } else { 'LuigisMansion-Online-Player2' }
+        $profile = Join-Path $env:LOCALAPPDATA $profileName
         $profileData = Join-Path $profile "Luigi's Mansion Recompiled"
         $mainData = Join-Path $env:APPDATA "Luigi's Mansion Recompiled"
         if ($env:LM_PORTABLE -eq '1' -or
@@ -141,7 +148,7 @@ try {
         $gameEnv['APPDATA'] = $profile
         $gameEnv['LM_PORTABLE'] = '0'
         $gameEnv.Remove('LM_CARD_DIR')
-        Write-Host "Profil local du joueur 2 : $profileData"
+        Write-Host "Profil de jeu : $profileData"
     }
 
     $gameProcess = [Diagnostics.Process]::Start($gameStart)

@@ -10,6 +10,8 @@
 // tagged `us pal` in tools/recomp/hooks.txt where the European function was checked to take the same
 // arguments, and call-site ranges go through VA().
 #include "recomp/hle.h"
+#include "recomp/enhanced_lighting.h"
+#include "recomp/guest_util.h"
 #include "recomp/interp.h"
 #include "recomp/mirror_world.h"
 #include "recomp/silly_world.h"
@@ -106,8 +108,17 @@ HLE(fn_8006033C) {
 namespace {
 struct CostumeDrawScope {
     bool saved = online::drawingRemote;
-    explicit CostumeDrawScope(u32 model) { online::drawingRemote = saved || online::remoteModel(model); }
-    ~CostumeDrawScope() { online::drawingRemote = saved; }
+    u32 savedElite = online::drawingElite;
+    explicit CostumeDrawScope(Ctx& c) {
+        const u32 model = c.r[3], actor = c.r[21];
+        online::drawingRemote = saved || online::remoteModel(model);
+        if (!savedElite && enh::ghostPass() && gu::inMem1(actor) && rd32(actor + 4) == model)
+            online::drawingElite = online::eliteColor(actor);
+    }
+    ~CostumeDrawScope() {
+        online::drawingRemote = saved;
+        online::drawingElite = savedElite;
+    }
 };
 }
 
@@ -115,7 +126,7 @@ HLE(fn_80059C54) {
     registerSiteTags();
     TagScope t(TagCat::Object, c.r[3], rd32(c.r[3] + 4));
     interp::tagGroup(c.r[3]);  // one instance: its matrices blend alike (interp.cpp, replayPair)
-    CostumeDrawScope costume(c.r[3]);
+    CostumeDrawScope costume(c);
     callOriginal(c, "fn_80059C54");
 }
 HLE(fn_80059F6C) {
@@ -126,7 +137,7 @@ HLE(fn_80059F6C) {
     interp::tagGroup(sStreamItem ? sStreamItem : c.r[3]);
     const u32 item = sStreamItem;
     sStreamItem = 0;  // (not for models drawn further inside)
-    CostumeDrawScope costume(c.r[3]);
+    CostumeDrawScope costume(c);
     callOriginal(c, "fn_80059F6C");
     sStreamItem = item;
 }
@@ -337,19 +348,19 @@ HLE(fn_8005A280) {  // shadow casters
 HLE(fn_800597C0) {
     TagScope t(TagCat::Object, c.r[3], 0x597C0, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
-    CostumeDrawScope costume(c.r[3]);
+    CostumeDrawScope costume(c);
     callOriginal(c, "fn_800597C0");
 }
 HLE(fn_800598E0) {
     TagScope t(TagCat::Object, c.r[3], 0x598E0, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
-    CostumeDrawScope costume(c.r[3]);
+    CostumeDrawScope costume(c);
     callOriginal(c, "fn_800598E0");
 }
 HLE(fn_800599E8) {
     TagScope t(TagCat::Object, c.r[3], 0x599E8, c.r[4]);
     interp::tagGroupIfNone(c.r[3]);
-    CostumeDrawScope costume(c.r[3]);
+    CostumeDrawScope costume(c);
     callOriginal(c, "fn_800599E8");
 }
 HLE(fn_80058A60) {

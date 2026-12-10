@@ -1452,7 +1452,9 @@ static void noteTexImage(u32 obj, u32 image) {
 }
 GXHLE_CPU(GXInitTexObj) {
     // F1 > Enhancements > Silly: Luigi's clothes / Poltergust colours (a recoloured host copy).
-    const void* image = silly::texOverride(c.r[4], u16(c.r[5]), u16(c.r[6]), c.r[7], online::drawingRemote);
+    const void* image = (online::drawingElite && !c.r[10])
+        ? silly::eliteTexOverride(c.r[4], c.r[5], c.r[6], c.r[7], online::drawingElite)
+        : silly::texOverride(c.r[4], u16(c.r[5]), u16(c.r[6]), c.r[7], online::drawingRemote);
     GXInitTexObj(sTex.forInit(c.r[3], kTexTag), image ? image : ptr(c.r[4]), u16(c.r[5]), u16(c.r[6]), GXTexFmt(c.r[7]),
                  GXTexWrapMode(c.r[8]), GXTexWrapMode(c.r[9]), GXBool(c.r[10]));
     noteTexImage(c.r[3], c.r[4]);

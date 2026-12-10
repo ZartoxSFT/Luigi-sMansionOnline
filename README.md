@@ -28,12 +28,13 @@ Sous Windows, ouvrez **Lancer-Jeu.bat** depuis l’Explorateur et choisissez le 
 | Tester le bot | Le script lance le jeu avec un faux Luigi qui tourne dans la pièce. |
 | Rejouer ses mouvements avec le bot | Le faux Luigi rejoue vos déplacements avec deux secondes de retard. |
 | Jouer en solo | Le script ouvre le jeu en mode solo. |
+| Tester les fantômes élites en solo | Profil de test dédié. Petits fantômes ×4 et chance d’élite de 50 % sur la version PAL. Les élites tirent une couleur parmi les 20 de Wind Waker Online, dont blanc, argent, gris foncé et obsidienne. |
 
 **Lancer-Serveur.bat** ouvre uniquement le relais. Dans ce cas, l’hôte peut choisir **Rejoindre** avec l’adresse `127.0.0.1` et son partenaire saisit l’IPv4 locale de l’hôte. Fermez le relais avec **Ctrl+C**.
 
 Pour essayer les deux fenêtres sur le même PC, choisissez **Héberger et jouer** puis ouvrez une seconde fois **Lancer-Jeu.bat** et rejoignez `127.0.0.1`. Cette seconde instance a son propre profil. Les fenêtres restent actives quand vous passez de l’une à l’autre. Le terminal de l’hôte indique la carte et la pièce de chaque joueur. Retrouvez-vous dans la même pièce pour voir les deux Luigi.
 
-Le PC qui lance le relais ou le bot doit avoir Python 3. Mettez le jeu et le relais à jour ensemble. Les deux joueurs utilisent la même version du jeu et le même multiplicateur. Le relais signale une différence de multiplicateur dans le terminal. Les valeurs 1, 2 et 3 règlent le nombre de placements de deux espèces ordinaires dans le manoir. La valeur par défaut est 1. Les fantômes portraits et les boss sont exclus.
+Le PC qui lance le relais ou le bot doit avoir Python 3. Mettez le jeu et le relais à jour ensemble. Les deux joueurs utilisent la même version du jeu et le même multiplicateur. Le relais signale une différence de multiplicateur dans le terminal. Les valeurs 1 à 4 règlent le nombre de placements de deux espèces ordinaires dans le manoir. La valeur par défaut est 1. Les fantômes portraits et les boss sont exclus.
 
 Le radar du mod indique la direction du partenaire sur la même carte. Ouvrez la carte du Game Boy Horror avec **Y** pour y voir son point de couleur et son pseudo. Un signe indique une différence de hauteur importante. Son modèle et son pseudo apparaissent dans la même pièce. La synchronisation expérimentale des deux espèces ordinaires utilise leur ligne de placement pour distinguer deux exemplaires. Une capture distante déclenche la fin de capture du moteur. Sur la version PAL, le relais attribue le lâcher d’objet d’un petit fantôme au joueur dont la capture arrive en premier. La collecte de cet objet et l’ouverture de la pièce demandent encore un test complet à deux.
 

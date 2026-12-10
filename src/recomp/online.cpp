@@ -68,10 +68,9 @@ bool localDowned();
 namespace {
 struct SharedGhost {
     u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
-    float hue = -1.0f;
+    u32 color{};
     unsigned aiTicks{};
     bool eliteChecked{}, localTest{};
-    std::chrono::steady_clock::time_point lastTestAppearance{};
     bool captured{}, acknowledged{}, pendingFinish{};
     bool rewardRequested{}, rewardGranted{};
     std::array<u32,3> position{};
@@ -101,6 +100,14 @@ struct Chest {
 };
 std::map<u32, Chest> chests;
 
+// The Wind Waker Online palette, including white, silver, dark grey and obsidian.
+constexpr std::array<u32, 20> kEliteColors{
+    0xD7263D, 0xFF7F11, 0xFFC300, 0x9BE931, 0x1E9E5A,
+    0x14A098, 0x1FD1E0, 0x2F80ED, 0x2238C9, 0x4A2C9E,
+    0x9B45E4, 0xE040C8, 0xFF8FC1, 0xFF6F59, 0x7A4A24,
+    0x7D7F2A, 0xF5F5F5, 0xA9B0BA, 0x3B3D42, 0x1B1B22,
+};
+
 u32 eliteHash(u32 value) {
     value = (value ^ (value >> 16)) * 0x7feb352du;
     value = (value ^ (value >> 15)) * 0x846ca68bu;
@@ -122,13 +129,13 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
             const u32 seed = eliteHash(map * 0x9e3779b9u ^ ghost.type * 0x85ebca6bu ^ ghost.row);
             constexpr u32 kEliteChancePercent = 50;
             if (hp < 99 && seed % 100 < kEliteChancePercent) {
-                ghost.hue = float(seed >> 16) / 65536.0f;
+                ghost.color = kEliteColors[eliteHash(seed + 0x9e3779b9u) % kEliteColors.size()];
                 const u32 increased = std::min(99u, hp + (hp + 1) / 2);
                 wr16(actor + 0xfc, increased);
                 wr32(thought + 0x89c, increased);
                 if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
-                    log("[online] elite ghost: map %u room %u row %u HP %u -> %u",
-                        map, ghost.room, ghost.row, hp, increased);
+                    log("[online] elite ghost: map %u room %u row %u HP %u -> %u color #%06X",
+                        map, ghost.room, ghost.row, hp, increased, ghost.color);
             }
         }
     }
@@ -136,21 +143,20 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
 }
 }
 
-bool eliteHue(u32 actor, float& hue) {
-    if (!relay() || !ver::pal() || !gu::inMem1(actor)) return false;
+u32 eliteColor(u32 actor) {
+    if ((!relay() && !soloEliteTest()) || !ver::pal() || !gu::inMem1(actor)) return 0;
     for (const auto& [pool, ghost] : ghosts) {
-        if (ghost.actor != actor || ghost.hue < 0 || (!ghost.localTest && rd32(pool) != ghost.thought) ||
+        if (ghost.actor != actor || !ghost.color || (!ghost.localTest && rd32(pool) != ghost.thought) ||
             rd32(ghost.thought + 0x808) != actor) continue;
-        hue = ghost.hue;
-        return true;
+        return ghost.color;
     }
-    return false;
+    return 0;
 }
 
 HLE(update__13EnemyStrategyFv) {
     const u32 strategy = c.r[3];
     callOriginal(c, "update__13EnemyStrategyFv");
-    if (!relay() || !ver::pal() || !gu::inMem1(strategy)) return;
+    if ((!relay() && !soloEliteTest()) || !ver::pal() || !gu::inMem1(strategy)) return;
     const u32 thought = rd32(strategy + 4);
     if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy ||
         rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
@@ -161,7 +167,7 @@ HLE(update__13EnemyStrategyFv) {
     }
     if (it == ghosts.end()) return;
     auto& ghost = it->second;
-    if (ghost.thought != thought || ghost.hue < 0 || ghost.captured ||
+    if (ghost.thought != thought || !ghost.color || ghost.captured ||
         (!ghost.localTest && rd32(it->first) != thought) || rd32(thought + 0x808) != ghost.actor ||
         rd16(ghost.actor + 0xfc) == 0 || ++ghost.aiTicks % 3 != 0) return;
     // Let the native strategy see each timer value and run each transition
@@ -172,12 +178,17 @@ HLE(update__13EnemyStrategyFv) {
     c = after;
 }
 
+bool soloEliteTest() {
+    static const char* value = std::getenv("LM_SOLO_ELITE_TEST");
+    return value && std::string_view(value) == "1" && !enabled();
+}
+
 int smallGhostCount() {
     static const int count = [] {
         const char* value = std::getenv("LM_SMALL_GHOST_COUNT");
         return value ? std::clamp(std::atoi(value), 1, 4) : 1;
     }();
-    return enabled() ? count : 1;
+    return enabled() || soloEliteTest() ? count : 1;
 }
 
 void resetGhosts() {
@@ -191,36 +202,13 @@ void resetGhosts() {
 }
 
 void registerSoloTestGhost(u32 thought) {
-    static const bool test = std::getenv("LM_SOLO_ELITE_TEST") != nullptr;
-    if (!test || !relay() || !ver::pal() || !gu::inMem1(thought)) return;
+    if (!soloEliteTest() || !ver::pal() || !gu::inMem1(thought)) return;
     const u32 pool = rd32(thought + 0x80c);
     if (ghosts.contains(pool)) return;
     const u32 actor = rd32(thought + 0x808);
-    if (!gu::inMem1(actor) || !gu::inMem1(coop::cachedPlayer(0))) return;
+    if (!gu::inMem1(actor)) return;
     if (auto existing = ghosts.find(thought); existing != ghosts.end()) {
-        if (existing->second.actor == actor) {
-            auto& ghost = existing->second;
-            const u32 strategy = rd32(thought + 0x800);
-            // Restart the native appearance if the teleported Anteroom
-            // encounter stalls in its entrance state again.
-            const auto now = std::chrono::steady_clock::now();
-            if (!ghost.captured && rd16(actor + 0xfc) > 0 && ghost.room == 42 && ghost.type == 11 &&
-                rd8(coop::cachedPlayer(0) + 0xb4) == ghost.room && gu::inMem1(strategy) &&
-                rd32(strategy) == 0x8034c764 && !gu::inMem1(rd32(strategy + 0x14))) {
-                const u16 state = rd16(strategy + 0xe);
-                if (rd16(strategy + 0xc) == 0xffff && state == 5 && rd8(actor + 0xe3) == 0 &&
-                    now - ghost.lastTestAppearance >= std::chrono::seconds(5)) {
-                    wr16(strategy + 0xc, 4);
-                    ghost.lastTestAppearance = now - std::chrono::seconds(3);
-                } else if (state == 4 && now - ghost.lastTestAppearance >= std::chrono::seconds(5) &&
-                           rd16(strategy + 0xc) == 0xffff && rd32(strategy + 0x10) >= 60) {
-                    wr16(strategy + 0xc, 5);
-                    ghost.lastTestAppearance = now;
-                    log("[online] solo test: started yellow ghost approach");
-                }
-            }
-            return;
-        }
+        if (existing->second.actor == actor) return;
         ghosts.erase(existing);
     }
     const u32 type = rd32(actor + 0x3c);
@@ -231,6 +219,10 @@ void registerSoloTestGhost(u32 thought) {
     if (species != "yapoo1" && species != "topoo1") return;
     const s16 hp = s16(rd16(actor + 0xfc));
     if (hp < 2 || hp >= 99) return;
+    for (const auto& [key, ghost] : ghosts) {
+        if (ghost.actor == actor && rd32(ghost.thought + 0x808) == actor &&
+            (ghost.localTest || rd32(key) == ghost.thought)) return;
+    }
     // Generator-spawned ghosts lack a shared placement ID. For an explicit
     // solo test, the local thought address can seed the elite roll.
     auto& ghost = ghosts.emplace(thought, SharedGhost{type, thought}).first->second;
@@ -239,7 +231,7 @@ void registerSoloTestGhost(u32 thought) {
 }
 
 void ghostPlaced(u32 pool, u32 type, u32 row) {
-    if (!relay()) return;
+    if (!relay() && !soloEliteTest()) return;
     ghosts.erase(pool); // The game recycles pool records.
     placements.erase(pool);
     if (type >= 0x29c8 / 0x1c) return;
@@ -317,6 +309,7 @@ HLE(fn_800E83A0__14unkEnCharacterFv) {
 }
 
 thread_local bool drawingRemote = false;
+thread_local u32 drawingElite = 0;
 u32 remoteColor() { return peerColor; }
 bool remoteModel(u32 model) {
     if (!livePeer) return false;

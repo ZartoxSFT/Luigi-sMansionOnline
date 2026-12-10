@@ -356,7 +356,7 @@ u32 portraitRecord(s32 idx) { return VA(0x803D5CD0) + 4 + 2 * u32(idx); }  // pl
 HLE(fn_800C0F08) {
     const u32 self = c.r[3];
     const u32 msg = inMem1(c.r[4]) ? rd32(c.r[4]) : 0;
-    if (online::enabled()) online::ghostEvent(self, msg);
+    if (online::enabled() || online::soloEliteTest()) online::ghostEvent(self, msg);
     if (coop::active()) coop::onGhostMessage(c);  // 2-player mode: messages from player 2
     cooptest::onMessage(self, msg);                // coop_test.cpp test aids (AI objects of the map)
     if (inMem1(self)) ghostlights::onCharacterEvent(rd32(self + 0x808), msg, self, c.r[4]);  // ghost_lights.cpp
@@ -531,7 +531,7 @@ HLE(fn_800E58D4__Q24Koga9EnManagerFUlPQ24Koga8ToolDatal) {
     }
     const u32 row = c.r[6];
     callOriginal(c, "fn_800E58D4__Q24Koga9EnManagerFUlPQ24Koga8ToolDatal");
-    if (online::enabled() && c.r[3]) online::ghostPlaced(c.r[3], type, row);
+    if ((online::enabled() || online::soloEliteTest()) && c.r[3]) online::ghostPlaced(c.r[3], type, row);
 }
 
 // EnHeartItem setup (sets how much the heart heals, +0x238; 10/20/50). Safety net only: a heart

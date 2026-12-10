@@ -268,18 +268,25 @@ float ghostHue(u32 actor) { return float(hashU32(actor * 0x9E3779B1u ^ rd32(acto
 // Ghost colours: Colour shuffle and/or Disco mansion. With Disco every ghost runs through the disco
 // colour cycle, offset by its own (shuffle) hue, so a room of ghosts is a dance floor rather than
 // one colour; with Colour shuffle alone each ghost keeps its hue.
-bool shuffleOn(u32 actor) {
-    float elite = 0;
-    return online::eliteHue(actor, elite) ||
-           ((cfg().ghostColorShuffle || cfg().disco) && gu::inMem1(actor) && isGhostType(rd32(actor + 0x3C)));
-}
-
 // Disco clock: game frames (the colour changes at the game rate; slow enough not to step visibly).
 u32 sDiscoFrames = 0;
 float discoHue() { return float(sDiscoFrames) / 300.0f * std::clamp(cfg().discoSpeed, 0.1f, 5.0f); }
-float ghostColor(u32 actor) {
-    float elite = 0;
-    return online::eliteHue(actor, elite) ? elite : ghostHue(actor) + (cfg().disco ? discoHue() : 0.0f);
+
+bool ghostTint(u32 actor, float rgb[3]) {
+    if (const u32 color = online::eliteColor(actor)) {
+        rgb[0] = float((color >> 16) & 255) / 255.0f;
+        rgb[1] = float((color >> 8) & 255) / 255.0f;
+        rgb[2] = float(color & 255) / 255.0f;
+        // The ghost layer adds light. Lift obsidian enough to leave a silhouette.
+        const float peak = std::max({rgb[0], rgb[1], rgb[2]});
+        const float gain = std::max(1.0f, 0.28f / peak);
+        for (int k = 0; k < 3; ++k) rgb[k] *= gain;
+        return true;
+    }
+    if ((!cfg().ghostColorShuffle && !cfg().disco) || !gu::inMem1(actor) ||
+        !isGhostType(rd32(actor + 0x3C))) return false;
+    hueRgb(ghostHue(actor) + (cfg().disco ? discoHue() : 0.0f), rgb);
+    return true;
 }
 
 // ---- Luigi's voice ---------------------------------------------------------------------------
@@ -382,9 +389,8 @@ u32 sTintGhost = 0;  // ghost whose lighting was set up last (its draw follows i
 }
 
 void tintGhostColor(u8 rgba[4]) {
-    if (!sTintGhost || !enh::ghostPass() || !shuffleOn(sTintGhost)) return;
     float h[3];
-    hueRgb(ghostColor(sTintGhost), h);
+    if (!sTintGhost || !enh::ghostPass() || !ghostTint(sTintGhost, h)) return;
     const float m = float(std::max({rgba[0], rgba[1], rgba[2]}));
     for (int k = 0; k < 3; k++) rgba[k] = u8(std::min(255.0f, m * (0.2f + 1.3f * h[k]) + 0.5f));
 }
@@ -392,10 +398,9 @@ void tintGhostColor(u8 rgba[4]) {
 void ghostMaterialColor(u32 actor, u32 colorPtr) {
     sCntTintCalls++;
     sTintGhost = actor;
-    if (!shuffleOn(actor) || colorPtr < 0x80000000u || colorPtr >= 0x84000000u) return;
-    sCntTint++;
     float rgb[3];
-    hueRgb(ghostColor(actor), rgb);
+    if (colorPtr < 0x80000000u || colorPtr >= 0x84000000u || !ghostTint(actor, rgb)) return;
+    sCntTint++;
     u8* p = hostp(colorPtr);
     // The material colour is a grey (0x40 for a fully visible ghost) that the ghost layer adds as
     // light: the same strength, in the ghost's own colour (a little brighter, as one saturated
@@ -405,11 +410,10 @@ void ghostMaterialColor(u32 actor, u32 colorPtr) {
 }
 
 void ghostLightingDone(Ctx& c, u32 actor) {
-    if (!shuffleOn(actor)) return;
+    float h[3];
+    if (!ghostTint(actor, h)) return;
     static u32 sCol = 0;
     if (!sCol && !(sCol = unused2::extraAlloc(8, 8))) return;
-    float h[3];
-    hueRgb(ghostColor(actor), h);
     for (int k = 0; k < 3; k++) hostp(sCol)[k] = u8(std::lround(30.0f + 200.0f * h[k]));
     hostp(sCol)[3] = 0xFF;
     gu::call(c, GU_SYM("GXSetChanAmbColor"), {4, sCol});
@@ -417,9 +421,8 @@ void ghostLightingDone(Ctx& c, u32 actor) {
 }
 
 bool ghostGlowColor(u32 actor, u32 rgb[3]) {
-    if (!shuffleOn(actor)) return false;
     float h[3];
-    hueRgb(ghostColor(actor), h);
+    if (!ghostTint(actor, h)) return false;
     for (int k = 0; k < 3; k++) rgb[k] = u32(std::lround(40.0f + 215.0f * h[k]));
     return true;
 }

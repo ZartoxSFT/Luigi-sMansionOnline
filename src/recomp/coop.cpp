@@ -48,6 +48,7 @@ bool sFixes = false;
 }  // namespace
 
 bool wanted() {
+    if (online::soloEliteTest()) return false;
     static const bool sEnv = envFlag("LM_COOP");
     return sEnv || online::enabled() || port::settings().enhancements.twoPlayer;
 }

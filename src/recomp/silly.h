@@ -10,6 +10,9 @@ void drawLuigiOptions();
 // Luigi's clothing or Poltergust textures and a colour option is on; nullptr otherwise.
 const void* texOverride(u32 image, u32 width, u32 height, u32 gxFormat, bool remote = false);
 
+// Recolour an elite ghost's S3D model texture, or return nullptr for other formats.
+const void* eliteTexOverride(u32 image, u32 width, u32 height, u32 gxFormat, u32 color);
+
 // Shared joint hook (guest thread). silly.cpp owns the one handler of fn_80058850, which builds an
 // S3D model's skinning matrices from its joint matrices; other modules change joints through it.
 // A scaler is called for every S3D model (S3DModel `s3d`, its relocated .mdl `mdl`) right before
