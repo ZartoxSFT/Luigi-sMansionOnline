@@ -20,6 +20,7 @@ KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
 VOICE = struct.Struct("!4sIIIII")
 ELEMENT = struct.Struct("!4sIIIIIII")
+DECOR = struct.Struct("!4sIIIIIIIII")
 CANDLE = struct.Struct("!4sIIIIIfff")
 
 
@@ -86,6 +87,28 @@ def boss_reply(ledger, data, pose):
     settings = (pose[13] >> 8) & 3
     ledger[settings] = ledger.get(settings, 0) | defeated
     return BOSSES.pack(b"LMV1", seq, game_map, ledger[settings])
+
+
+def decor_reply(ledger, data, pose, epoch):
+    magic, seq, game_map, room, row, ticket, cursor, client_epoch, _, _ = DECOR.unpack(data)
+    if (magic != b"LMD1" or seq != pose[1] or game_map != 2 or room >= 128
+            or (game_map, room) != pose[2:4] or pose[13] & 0x80):
+        return
+    entries = ledger.setdefault(((pose[13] >> 8) & 3, room), {})
+    if ticket:
+        if client_epoch != epoch or row >= 65536:
+            return
+        entries.setdefault(row, ticket)
+        return
+    if row:
+        return
+    if client_epoch != epoch or cursor > len(entries):
+        return DECOR.pack(b"LMD2", seq, game_map, room, 0, 0, 0, epoch, 0, 0)
+    # Insertion order is the replay cursor. Retrying a claim never advances it.
+    if cursor == len(entries):
+        return DECOR.pack(b"LMD2", seq, game_map, room, 0, 0, cursor, epoch, 0, 0)
+    placement, owner = list(entries.items())[cursor]
+    return DECOR.pack(b"LMD2", seq, game_map, room, placement, owner, cursor, epoch, 0, 0)
 
 
 def action_reply(data, sender, peer):
@@ -217,6 +240,8 @@ def serve(server, checkpoint):
     rooms = checkpoint.restore("room")
     keys = checkpoint.restore("keys")
     bosses = checkpoint.restore("boss")
+    decor = {}
+    decor_epoch = time.monotonic_ns() & 0xffffffff or 1
     mismatch_reported = False
     while True:
         data, address = server.recvfrom(65535)
@@ -229,6 +254,8 @@ def serve(server, checkpoint):
         if len(peers) < 2:
             mismatch_reported = False
         if had_peers and not peers:
+            decor.clear()
+            decor_epoch = (decor_epoch + 1) & 0xffffffff or 1
             if checkpoint.db is None:
                 ledger.clear()
                 rooms.clear()
@@ -239,6 +266,12 @@ def serve(server, checkpoint):
                 # again from its native state when both players return.
                 ledger.clear()
                 ledger.update(restored_captures(checkpoint))
+        if len(data) == DECOR.size:
+            if address in peers:
+                response = decor_reply(decor, data, peers[address][1], decor_epoch)
+                if response:
+                    server.sendto(response, address)
+            continue
         if len(data) in (VOICE.size, ELEMENT.size, CANDLE.size):
             if address in peers:
                 for other, (arrival, remote) in peers.items():

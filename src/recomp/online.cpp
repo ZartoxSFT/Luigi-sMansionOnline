@@ -63,6 +63,7 @@ bool insideGuideDraw = false;
 #ifdef _WIN32
 void refreshGuidePeer();
 bool localDowned();
+void clearFurnitureActors();
 #endif
 }
 namespace {
@@ -436,6 +437,9 @@ void resetGhosts() {
     sentCandles = {};
     receivedCandles = {};
     chests.clear();
+#ifdef _WIN32
+    clearFurnitureActors();
+#endif
 }
 
 void registerEncounterGhost(u32 thought) {
@@ -954,6 +958,44 @@ constexpr u32 kElementReply = 0x4c4d4532; // LME2
 constexpr u32 kCandleReport = 0x4c4d4631; // LMF1
 constexpr u32 kCandleReply = 0x4c4d4632; // LMF2
 bool replayingVoice = false;
+constexpr u32 kDecorReport = 0x4c4d4431; // LMD1
+constexpr u32 kDecorReply = 0x4c4d4432; // LMD2
+constexpr u32 kDecorMap = 2;
+constexpr unsigned kDecorRooms = 128;
+using DecorPacket = std::array<u32, 10>;
+
+using FurnitureLoot = std::array<u32, 2>;
+
+struct FurnitureSearch {
+    u32 itemRow{}, claim{}, owner{};
+    bool played{};
+};
+struct DecorRoom {
+    std::map<u32, FurnitureSearch> furniture;
+    u32 cursor{};
+};
+
+bool replayingFurniture = false;
+const FurnitureLoot* furnitureRollOverride = nullptr;
+std::map<u32, u32> furnitureActors;
+void clearFurnitureActors() { furnitureActors.clear(); }
+
+u32 furnitureItemFlags(Ctx& c, u32 row) {
+    // PAL: the per-placement item record selected by the native search routine.
+    const u32 table = rd32(c.r[13] + 0x450);
+    const u32 record = table + row * 12;
+    return gu::inMem1(table) && gu::inMem1(record + 11) ? record + 4 : 0;
+}
+
+bool rollFurnitureLoot(Ctx& c, u32 actor, FurnitureLoot& loot) {
+    // Roll once, as the game does. Preserve the result for replay because
+    // drawing from the furniture's item table can consume random state.
+    static const u32 item = hleAlloc(8, 4);
+    gu::call(c, GU_SYM("palfn_800EB8F8"), {item, rd32(actor + 0xcc)});
+    loot = {rd32(item), rd32(item + 4)};
+    return gu::call(c, 0x800ec650, {item}) != 0;
+}
+
 using Packet = std::array<u32, 17>;
 using KeyBits = std::array<u32, 8>;
 bool luigiVoice(u32 id) { return id >= 0x2800 && id <= 0x28ff; }
@@ -1046,6 +1088,88 @@ public:
         if (started_) WSACleanup();
     }
 
+    bool canShareFurniture(u32 room) const { return room < kDecorRooms && decorEpoch_ != 0; }
+
+    bool furniturePending(u32 room, u32 row) const {
+        const auto& furniture = decorRooms_[room].furniture;
+        return furniture.find(row) != furniture.end();
+    }
+
+    void claimFurniture(u32 room, u32 row, u32 itemRow) {
+        static u32 ticket = eliteHash(u32(Clock::now().time_since_epoch().count()) ^
+                                       u32(GetCurrentProcessId()));
+        do { ++ticket; } while (!ticket);
+        auto& search = decorRooms_[room].furniture[row];
+        search.claim = ticket;
+        search.itemRow = itemRow;
+    }
+
+    void playFurniture(Ctx& c, u32 room) {
+        if (!ver::pal() || room >= kDecorRooms) return;
+        auto& furniture = decorRooms_[room].furniture;
+        if (furniture.empty()) return;
+        for (auto& [row, search] : furniture) {
+            if (!search.owner) continue;
+            const auto placement = furnitureActors.find(row);
+            if (placement == furnitureActors.end()) continue;
+            const u32 actor = placement->second;
+            const u32 itemFlags = furnitureItemFlags(c, row);
+            if (!itemFlags || rd32(itemFlags - 4) != actor || rd8(actor + 0x40) != room) continue;
+            const u32 flags = rd32(actor + 0x8c);
+            if (!search.played) {
+                search.played = true;
+                const bool local = search.owner == search.claim;
+                if (!local) wr32(actor + 0x8c, flags | 1);
+                FurnitureLoot loot{};
+                if (local) {
+                    // Resolve the current mansion's item table after any room or map reload.
+                    loot = {gu::call(c, 0x800bd368, {0x80354f00}), search.itemRow};
+                    if (!loot[0]) {
+                        search.played = false;
+                        continue;
+                    }
+                    furnitureRollOverride = &loot;
+                }
+                replayingFurniture = true;
+                gu::call(c, GU_SYM("palfn_80032A04"), {actor, 1, 0});
+                furnitureRollOverride = nullptr;
+                replayingFurniture = false;
+                const u32 model = rd32(actor + 0x70);
+                if (!local && !rd8(actor + 0x38) && gu::inMem1(model) &&
+                    gu::inMem1(rd32(model + 0x70))) {
+                    gu::call(c, 0x80027874, {actor, 1}); // native action animation
+                }
+                log("[online] furniture room %u row %u (%s)", room, row, local ? "loot" : "remote");
+            }
+            wr32(actor + 0x8c, rd32(actor + 0x8c) | 1);
+            wr32(itemFlags, rd32(itemFlags) | 8);
+        }
+    }
+
+    void sendDecor(u32 room, u32 row, u32 ticket, u32 cursor) {
+        DecorPacket packet{kDecorReport, sequence_, kDecorMap, room, row, ticket, cursor, decorEpoch_};
+        for (auto& field : packet) field = htonl(field);
+        send(socket_, reinterpret_cast<const char*>(packet.data()), sizeof(packet), 0);
+    }
+
+    void receiveDecor(Packet& packet, u32 room) {
+        for (size_t i = 0; i < DecorPacket{}.size(); ++i) packet[i] = ntohl(packet[i]);
+        if (packet[0] != kDecorReply || packet[2] != kDecorMap || room >= kDecorRooms ||
+            packet[3] != room || sequence_ - packet[1] > 15 || packet[4] >= 65536 || !packet[7])
+            return;
+        if (decorEpoch_ && sequence_ - packet[1] > sequence_ - lastDecorSequence_) return;
+        if (decorEpoch_ != packet[7]) {
+            decorEpoch_ = packet[7];
+            decorRooms_ = {};
+        }
+        lastDecorSequence_ = packet[1];
+        auto& decor = decorRooms_[room];
+        if (packet[5] && packet[6] == decor.cursor) {
+            decor.furniture[packet[4]].owner = packet[5];
+            ++decor.cursor;
+        }
+    }
+
     bool update(u32 map, u32 local, bool advertise = true) {
         if (socket_ == INVALID_SOCKET) return false;
         const auto now = Clock::now();
@@ -1101,6 +1225,13 @@ public:
             for (auto& field : packet) field = htonl(field);
             send(socket_, reinterpret_cast<const char*>(packet.data()), relay() ? sizeof(packet) : 36, 0);
             if (relay()) {
+                if (advertise && ver::pal() && map == kDecorMap && room < kDecorRooms) {
+                    const auto& decor = decorRooms_[room];
+                    for (const auto& [row, search] : decor.furniture)
+                        if (search.claim && !search.owner)
+                            sendDecor(room, row, search.claim, decor.cursor);
+                    sendDecor(room, 0, 0, decor.cursor);
+                }
                 if (advertise) for (const auto& hit : sentHits) {
                     if (!hit.ticket || hit.map != map || hit.room != room ||
                         now - hit.time >= std::chrono::milliseconds(150)) continue;
@@ -1203,6 +1334,11 @@ public:
             if (size == SOCKET_ERROR) {
                 if (WSAGetLastError() == WSAEMSGSIZE) continue;
                 break;
+            }
+            if (relay() && size == sizeof(DecorPacket)) {
+                if (advertise && ver::pal() && map == kDecorMap)
+                    receiveDecor(packet, rd8(local + 0xb4));
+                continue;
             }
             if (relay() && size == 16) {
                 for (int word = 0; word < 4; ++word) packet[word] = ntohl(packet[word]);
@@ -1697,6 +1833,8 @@ private:
     bool finishingDown_{};
     u32 outgoingVoice_{}, outgoingVoiceMap_{}, outgoingVoiceRoom_{}, outgoingVoiceTicket_{}, queuedVoice_{};
     Clock::time_point outgoingVoiceTime_{}, lastPlayedVoice_{};
+    std::array<DecorRoom, kDecorRooms> decorRooms_{};
+    u32 decorEpoch_{}, lastDecorSequence_{};
     std::array<u32, 8> recentVoiceTickets_{};
     unsigned nextVoiceTicket_{};
     bool joinHeld_{};
@@ -1800,6 +1938,58 @@ void refreshGuidePeer() {
 
 }  // namespace
 #endif
+
+HLE(palfn_80031670) {
+    [[maybe_unused]] const u32 row = c.r[3];
+    callOriginal(c, "palfn_80031670");
+#ifdef _WIN32
+    if (relay() && row < 65536 && gu::inMem1(c.r[3]) &&
+        rd32(VA(0x804D80C8)) == kDecorMap)
+        furnitureActors.insert_or_assign(row, c.r[3]);
+#endif
+}
+
+HLE(palfn_800EB8F8) {
+#ifdef _WIN32
+    if (furnitureRollOverride && c.lr == 0x80032c18) {
+        wr32(c.r[3], (*furnitureRollOverride)[0]);
+        wr32(c.r[3] + 4, (*furnitureRollOverride)[1]);
+        return;
+    }
+#endif
+    callOriginal(c, "palfn_800EB8F8");
+}
+
+HLE(palfn_80032A04) {
+#ifdef _WIN32
+    const u32 actor = c.r[3], local = coop::cachedPlayer(0);
+    if (relay() && !replayingFurniture && gu::inMem1(actor) && gu::inMem1(local) &&
+        !c.r[5] && (c.r[4] || rd32(actor + 0x84) == 30) &&
+        rd32(VA(0x804D80C8)) == kDecorMap) {
+        const u32 room = rd8(local + 0xb4), row = rd32(actor + 0xbc);
+        const auto placement = furnitureActors.find(row);
+        if (room == rd8(actor + 0x40) && client().canShareFurniture(room) &&
+            placement != furnitureActors.end() && placement->second == actor &&
+            !(rd32(actor + 0x8c) & 3)) {
+            const u32 itemFlags = furnitureItemFlags(c, row);
+            if (itemFlags && rd32(itemFlags - 4) == actor && rd16(itemFlags + 4) == 0xffff &&
+                !(rd32(itemFlags) & 8)) {
+                if (client().furniturePending(room, row)) return;
+                FurnitureLoot loot;
+                if (rollFurnitureLoot(c, actor, loot)) {
+                    client().claimFurniture(room, row, loot[1]);
+                    return;
+                }
+                furnitureRollOverride = &loot;
+                callOriginal(c, "palfn_80032A04");
+                furnitureRollOverride = nullptr;
+                return;
+            }
+        }
+    }
+#endif
+    callOriginal(c, "palfn_80032A04");
+}
 
 HLE(fn_80156E38) {
     [[maybe_unused]] const u32 strategy = c.r[3];
@@ -1927,6 +2117,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         finishRemoteCaptures(c, map, room);
         client().playElementHits(c, map, room);
         client().applyRoomProgress(c, map, room);
+        if (map == kDecorMap) client().playFurniture(c, room);
         if (map == 2) client().applyKeys(c, local);
         client().applyBossProgress(map);
     }

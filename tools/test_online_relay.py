@@ -4,10 +4,39 @@ import time
 import unittest
 
 from online_relay import (
-    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, ELEMENT, GHOST, GHOST_UPDATE,
+    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, ELEMENT, GHOST, GHOST_UPDATE,
     KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, VOICE,
-    action_reply, boss_reply, ghost_reply, key_reply, restored_captures, room_reply,
+    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, restored_captures, room_reply,
 )
+
+
+class FurnitureSearchTest(unittest.TestCase):
+    def test_simultaneous_search_and_retries_keep_one_loot_owner(self):
+        ledger = {}
+        epoch = 5
+
+        def request(room, row=0, ticket=0, cursor=0, request_epoch=epoch, *,
+                    pose_room=None, settings=0):
+            pose = (b"LMP7", 9, 2, room if pose_room is None else pose_room, *([0] * 9), settings)
+            data = DECOR.pack(b"LMD1", 9, 2, room, row, ticket, cursor, request_epoch, 0, 0)
+            response = decor_reply(ledger, data, pose, epoch)
+            return DECOR.unpack(response)[4:8] if response else None
+
+        self.assertEqual(request(3, cursor=50, request_epoch=4), (0, 0, 0, epoch))
+        request(3, row=210, ticket=111, request_epoch=4)
+        request(3, row=210, ticket=222, pose_room=4)
+        self.assertEqual(request(3), (0, 0, 0, epoch))
+
+        request(3, row=210, ticket=111)
+        request(3, row=210, ticket=222)
+        request(3, row=210, ticket=111)
+        request(3, row=197, ticket=333)
+        self.assertEqual(request(3), (210, 111, 0, epoch))
+        self.assertEqual(request(3), (210, 111, 0, epoch))
+        self.assertEqual(request(3, cursor=1), (197, 333, 1, epoch))
+        self.assertEqual(request(3, cursor=2), (0, 0, 2, epoch))
+        self.assertEqual(request(4), (0, 0, 0, epoch))
+        self.assertEqual(request(3, settings=0x100), (0, 0, 0, epoch))
 
 
 class CaptureRewardTest(unittest.TestCase):
