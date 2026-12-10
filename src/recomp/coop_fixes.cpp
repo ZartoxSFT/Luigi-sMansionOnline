@@ -802,17 +802,19 @@ HLE(fn_8001CEAC) {
 void onGhostMessage(Ctx& c) {
     const u32 msg = gu::inMem1(c.r[4]) ? rd32(c.r[4]) : ~0u;
     const u32 self = c.r[3];
-    if (fixes() && !off(0x80) && gu::inMem1(self)) {
+    if ((fixes() || online::enabled()) && !off(0x80) && gu::inMem1(self)) {
         const u32 a = rd32(self + 0x808);
         if (msg == 9 && gu::inMem1(a)) {  // fishing begins: the player whose suction hooked it
-            const int who = suctionPlayer(c, a, 1500.0f, -1.0f);
+            const int aiming = suctionPlayer(c, a, 1500.0f, -1.0f);
+            const int peerOwner = online::ghostSuctionOwner(self);
+            const int who = aiming >= 0 ? aiming : peerOwner;
             if (who >= 0 && rd32(self + 0x950) <= 1 && rd32(self + 0x950) != u32(who)) {
                 log("[coop] %08X (type %u) hooked by player %d's Poltergust (was dealing with player %u)", self, rd32(a + 0x3C),
                     who + 1, rd32(self + 0x950) + 1);
                 wr32(self + 0x950, u32(who));
             }
         }
-        if (gu::inMem1(a) && !isGhost(a) && rd32(a + 0x3C) > 10 && msg != 3 && msg != 4 &&
+        if (fixes() && gu::inMem1(a) && !isGhost(a) && rd32(a + 0x3C) > 10 && msg != 3 && msg != 4 &&
             std::find(sObjects.begin(), sObjects.end(), self) == sObjects.end())
             sObjects.push_back(self);
     }

@@ -70,13 +70,17 @@ struct SharedGhost {
     u32 type{}, row{}, actor{}, thought{}, room{}, hp{}, lastReply{};
     u32 color{};
     unsigned aiTicks{};
-    bool eliteChecked{}, localTest{};
+    bool eliteChecked{}, localTest{}, generated{}, major{}, fixedIdentity{};
     bool captured{}, acknowledged{}, pendingFinish{};
-    bool rewardRequested{}, rewardGranted{};
+    bool rewardRequested{}, rewardGranted{}, rewardDelivered{};
+    std::chrono::steady_clock::time_point lastSuction{}, lastBeam{}, remoteStateTime{}, lastCombatReply{};
+    u32 remoteCombat{};
+    std::chrono::steady_clock::time_point remoteBeamTime{};
     std::array<u32,3> position{};
 };
 std::map<u32, SharedGhost> ghosts; // Local pool record to stable map placement.
 u32 completingRemoteThought = 0;
+bool replayingBeam = false;
 struct Placement { u32 type, row; };
 std::map<u32, Placement> placements;
 struct ElementHit {
@@ -108,6 +112,44 @@ constexpr std::array<u32, 20> kEliteColors{
     0x7D7F2A, 0xF5F5F5, 0xA9B0BA, 0x3B3D42, 0x1B1B22,
 };
 
+// The high bits separate map placements, scripted spawns and generator spawns.
+constexpr u32 kScriptedRow = 0x4000, kGeneratedRow = 0x8000;
+constexpr u32 kPortraitRow = kGeneratedRow - 1;
+constexpr u32 kCaptured = 1, kGhostOwner = 2, kCaptureReward = 4;
+constexpr u32 kSuction = 8, kBeam = 16, kVisibleBody = 32, kMajor = 64, kTargetsPartner = 128;
+constexpr u32 kCooperativePull = 1u << 24;
+constexpr u32 kCombatBits = kSuction | kBeam | kVisibleBody | kMajor | kTargetsPartner | 0x00ffff00;
+constexpr u32 kGhostReport = 0x4c4d4733, kGhostReply = 0x4c4d5233;
+
+bool smallSpecies(u32 type) {
+    if (type >= 0x29c8 / 0x1c) return false;
+    const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
+    if (!gu::inMem1(name)) return false;
+    const std::string_view species(gstr(name));
+    return species == "yapoo1" || species == "topoo1";
+}
+
+// The four boss arenas have their own end-of-fight scripts. The remaining
+// portraits finish through the same EnThought capture message as small ghosts.
+bool arenaBoss(u32 type) { return type == 64 || type == 213 || type == 220 || type == 221; }
+
+bool directThought(const SharedGhost& ghost) { return ghost.localTest || ghost.generated || ghost.fixedIdentity; }
+
+auto findGhost(u32 thought) {
+    auto entry = ghosts.find(thought);
+    if (entry == ghosts.end()) entry = ghosts.find(rd32(thought + 0x80c));
+    return entry;
+}
+
+u32 ghostThought(u32 key, const SharedGhost& ghost) {
+    return directThought(ghost) ? key : rd32(key);
+}
+
+u32 ghostPhase(u32 thought) {
+    const u32 strategy = rd32(thought + 0x800);
+    return gu::inMem1(strategy) ? std::min(u32(rd16(strategy + 0xe)), 255u) : 255u;
+}
+
 u32 eliteHash(u32 value) {
     value = (value ^ (value >> 16)) * 0x7feb352du;
     value = (value ^ (value >> 15)) * 0x846ca68bu;
@@ -121,7 +163,7 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
     ghost.actor = actor;
     ghost.thought = thought;
     ghost.room = rd8(actor + 0xb4);
-    if (ver::pal() && !ghost.eliteChecked) {
+    if (ver::pal() && !ghost.major && !ghost.eliteChecked) {
         const u32 hp = rd16(actor + 0xfc);
         if (hp > 0) {
             ghost.eliteChecked = true;
@@ -146,7 +188,7 @@ bool bindGhostActor(SharedGhost& ghost, u32 thought) {
 u32 eliteColor(u32 actor) {
     if ((!relay() && !soloEliteTest()) || !ver::pal() || !gu::inMem1(actor)) return 0;
     for (const auto& [pool, ghost] : ghosts) {
-        if (ghost.actor != actor || !ghost.color || (!ghost.localTest && rd32(pool) != ghost.thought) ||
+        if (ghost.actor != actor || !ghost.color || ghostThought(pool, ghost) != ghost.thought ||
             rd32(ghost.thought + 0x808) != actor) continue;
         return ghost.color;
     }
@@ -158,17 +200,24 @@ HLE(update__13EnemyStrategyFv) {
     callOriginal(c, "update__13EnemyStrategyFv");
     if ((!relay() && !soloEliteTest()) || !ver::pal() || !gu::inMem1(strategy)) return;
     const u32 thought = rd32(strategy + 4);
-    if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy ||
-        rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
-    auto it = ghosts.find(rd32(thought + 0x80c));
+    if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy) return;
+    if (relay()) {
+        const u32 actor = rd32(thought + 0x808);
+        const u32 type = gu::inMem1(actor) ? rd32(actor + 0x3c) : 0;
+        const u32 map = rd32(VA(0x804D80C8));
+        if (arenaBoss(type) && map >= 9 && map <= 13 && findGhost(thought) == ghosts.end())
+            majorGhostSpawn(thought, type);
+    }
+    if (rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
+    auto it = findGhost(thought);
     if (it == ghosts.end()) {
-        registerSoloTestGhost(thought);
+        registerEncounterGhost(thought);
         it = ghosts.find(thought);
     }
     if (it == ghosts.end()) return;
     auto& ghost = it->second;
     if (ghost.thought != thought || !ghost.color || ghost.captured ||
-        (!ghost.localTest && rd32(it->first) != thought) || rd32(thought + 0x808) != ghost.actor ||
+        ghostThought(it->first, ghost) != thought || rd32(thought + 0x808) != ghost.actor ||
         rd16(ghost.actor + 0xfc) == 0 || ++ghost.aiTicks % 3 != 0) return;
     // Let the native strategy see each timer value and run each transition
     // exactly once. The tug-of-war remains on the original cadence.
@@ -201,8 +250,9 @@ void resetGhosts() {
     chests.clear();
 }
 
-void registerSoloTestGhost(u32 thought) {
-    if (!soloEliteTest() || !ver::pal() || !gu::inMem1(thought)) return;
+void registerEncounterGhost(u32 thought) {
+    const bool solo = soloEliteTest();
+    if ((!solo && !relay()) || !ver::pal() || !gu::inMem1(thought)) return;
     const u32 pool = rd32(thought + 0x80c);
     if (ghosts.contains(pool)) return;
     const u32 actor = rd32(thought + 0x808);
@@ -212,51 +262,143 @@ void registerSoloTestGhost(u32 thought) {
         ghosts.erase(existing);
     }
     const u32 type = rd32(actor + 0x3c);
-    if (type >= 0x29c8 / 0x1c) return;
-    const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
-    if (!gu::inMem1(name)) return;
-    const std::string_view species(gstr(name));
-    if (species != "yapoo1" && species != "topoo1") return;
+    if (!smallSpecies(type)) return;
     const s16 hp = s16(rd16(actor + 0xfc));
     if (hp < 2 || hp >= 99) return;
     for (const auto& [key, ghost] : ghosts) {
         if (ghost.actor == actor && rd32(ghost.thought + 0x808) == actor &&
-            (ghost.localTest || rd32(key) == ghost.thought)) return;
+            ghostThought(key, ghost) == ghost.thought) return;
     }
-    // Generator-spawned ghosts lack a shared placement ID. For an explicit
-    // solo test, the local thought address can seed the elite roll.
-    auto& ghost = ghosts.emplace(thought, SharedGhost{type, thought}).first->second;
-    ghost.localTest = true;
+    u32 row = thought;
+    if (!solo) {
+        const u32 local = coop::cachedPlayer(0);
+        const u32 room = rd8(actor + 0xb4);
+        const u32 flags = rd32(actor + 0x40);
+        if (!local || !gu::inMem1(local) || rd32(VA(0x804D80C8)) != 2 || room != rd8(local + 0xb4) ||
+            (flags & 0x6000) || ghostPhase(thought) != 4) return;
+        // Room script spawns can bypass EnemyGenerator (the Anteroom does).
+        // Recover the identity from the fixed spawn point during state 4,
+        // before any player-specific approach movement.
+        const float x = gu::rdf(actor + 0x44), z = gu::rdf(actor + 0x4c);
+        if (!std::isfinite(x) || !std::isfinite(z) || std::fabs(x) >= 30000.f || std::fabs(z) >= 30000.f) return;
+        const u32 cellX = u32(s32(std::lround(x / 10.0f))), cellZ = u32(s32(std::lround(z / 10.0f)));
+        row = kScriptedRow | (eliteHash(cellX * 0x9e3779b9u ^ cellZ) % (kScriptedRow - 1));
+        for (const auto& [key, ghost] : ghosts)
+            if (ghost.row == row && ghost.room == room && ghost.type == type &&
+                !ghost.captured && ghost.actor != actor && ghostThought(key, ghost) == ghost.thought) return;
+    }
+    auto& ghost = ghosts.emplace(thought, SharedGhost{type, row}).first->second;
+    ghost.localTest = solo;
+    ghost.fixedIdentity = !solo;
     bindGhostActor(ghost, thought);
+    if (!solo && std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+        log("[online] scripted ghost type %u room %u spawn %u", type, ghost.room, row);
+
 }
 
-void ghostPlaced(u32 pool, u32 type, u32 row) {
+HLE(palfn_800C5A3C) {
+    const u32 generator = c.r[3], type = c.r[4];
+    const bool track = relay() && rd32(VA(0x804D80C8)) == 2 && smallSpecies(type);
+    const u32 row = track ? rd32(generator + 0x80c) : 0;
+    const u32 ordinal = track ? rd32(generator + 0x860) : 0;
+    callOriginal(c, "palfn_800C5A3C");
+    const u32 thought = c.r[3];
+    if (!track || row >= 256 || ordinal >= 128 || !gu::inMem1(thought)) return;
+    auto& ghost = ghosts.insert_or_assign(thought, SharedGhost{type, kGeneratedRow | (row << 7) | ordinal}).first->second;
+    ghost.generated = true;
+    bindGhostActor(ghost, thought);
+    if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+        log("[online] generator %u spawn %u type %u synchronized as %u", row, ordinal, type, ghost.row);
+}
+
+void majorGhostSpawn(u32 thought, u32 type) {
+    if (!relay() || !ver::pal() || !gu::inMem1(thought)) return;
+    if (const auto it = findGhost(thought); it != ghosts.end() && it->second.major) return;
+    auto& ghost = ghosts.insert_or_assign(thought, SharedGhost{type, kPortraitRow}).first->second;
+    ghost.major = true;
+    ghost.fixedIdentity = true;
+    bindGhostActor(ghost, thought);
+    if (ghost.actor && std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+        log("[online] portrait/boss type %u room %u HP %u", type, ghost.room, rd16(ghost.actor + 0xfc));
+}
+
+void ghostPlaced(u32 pool, u32 type, u32 row, bool major) {
     if (!relay() && !soloEliteTest()) return;
     ghosts.erase(pool); // The game recycles pool records.
     placements.erase(pool);
-    if (type >= 0x29c8 / 0x1c) return;
-    if (row < 65536 && type > 1) placements.insert_or_assign(pool, Placement{type, row});
-    const u32 name = rd32(VA(0x8033B590) + 0x1c * type + 0x18);
-    if (!gu::inMem1(name)) return;
-    const std::string_view species(gstr(name));
-    if (species != "yapoo1" && species != "topoo1") return;
-    static const bool trace = std::getenv("LM_ONLINE_TRACE_GHOSTS") != nullptr;
-    if (trace) log("[online] ghost placement %s: pool %08x, row %u", gstr(name), pool, row);
-    if (row >= 65536) return;
+    if (type >= 0x29c8 / 0x1c || row >= kScriptedRow || type <= 1) return;
+    placements.insert_or_assign(pool, Placement{type, row});
+    if (major) {
+        majorGhostSpawn(rd32(pool), type);
+        return;
+    }
+    if (!smallSpecies(type)) return;
     auto& ghost = ghosts.emplace(pool, SharedGhost{type, row}).first->second;
-    // Factory setup can already have emitted the initial EnThought messages
-    // before returning this pool record.
     bindGhostActor(ghost, rd32(pool));
+    if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+        log("[online] ghost placement type %u: pool %08x, row %u, major %u", type, pool, row, unsigned(major));
+}
+
+void ghostVacuumTick(u32 actor) {
+    if (!relay()) return;
+    for (auto& [key, ghost] : ghosts)
+        if (ghost.actor == actor && !ghost.captured && ghostThought(key, ghost) == ghost.thought &&
+            rd32(ghost.thought + 0x950) == 0)
+            ghost.lastSuction = std::chrono::steady_clock::now();
+}
+
+int ghostSuctionOwner(u32 thought) {
+    if (!relay() || !gu::inMem1(thought)) return -1;
+    const auto it = findGhost(thought);
+    if (it == ghosts.end() || it->second.thought != thought || it->second.captured) return -1;
+    const auto& ghost = it->second;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - ghost.lastSuction < std::chrono::milliseconds(140)) return 0;
+    if ((ghost.remoteCombat & kSuction) &&
+        now - ghost.remoteStateTime < std::chrono::milliseconds(180)) return 1;
+    return -1;
+}
+
+bool ghostCooperativePull(u32 actor) {
+    if (!relay()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& [key, ghost] : ghosts)
+        if (!ghost.major && ghost.actor == actor && !ghost.captured &&
+            ghostThought(key, ghost) == ghost.thought &&
+            (ghost.remoteCombat & (kGhostOwner | kCooperativePull)) == (kGhostOwner | kCooperativePull) &&
+            now - ghost.lastSuction < std::chrono::milliseconds(140) &&
+            now - ghost.lastCombatReply < std::chrono::milliseconds(180)) return true;
+    return false;
+}
+
+bool remoteGhostBeam(u32 thought) {
+    if (!relay() || !gu::inMem1(thought)) return false;
+    const auto it = findGhost(thought);
+    return it != ghosts.end() && it->second.thought == thought &&
+        std::chrono::steady_clock::now() - it->second.remoteBeamTime < std::chrono::milliseconds(130);
+}
+
+u32 ghostDrawAlpha(u32 actor, u32 alpha) {
+    if (!relay()) return alpha;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& [key, ghost] : ghosts)
+        if (!ghost.major && ghost.actor == actor && !ghost.captured &&
+            ghostThought(key, ghost) == ghost.thought && now - ghost.remoteStateTime < std::chrono::milliseconds(180))
+            return (ghost.remoteCombat & kVisibleBody) ? ((ghost.remoteCombat >> 8) & 255) : 0;
+    return alpha;
 }
 
 void elementHit(u32 thought, u32 message) {
     if (!relay() || !ver::pal() || replayingElement || message < 13 || message > 18 || !gu::inMem1(thought)) return;
     const u32 pool = rd32(thought + 0x80c);
     const auto placement = placements.find(pool);
-    const u32 local = coop::cachedPlayer(0);
-    const u32 actor = rd32(thought + 0x808);
-    if (placement == placements.end() || rd32(pool) != thought || !gu::inMem1(local) ||
-        !gu::inMem1(actor) || rd32(actor + 0x3c) != placement->second.type ||
+    const auto ghost = findGhost(thought);
+    const bool tracked = ghost != ghosts.end() && ghost->second.thought == thought &&
+                         !ghost->second.localTest && ghostThought(ghost->first, ghost->second) == thought;
+    if (!tracked && (placement == placements.end() || rd32(pool) != thought)) return;
+    const auto [type, row] = tracked ? Placement{ghost->second.type, ghost->second.row} : placement->second;
+    const u32 local = coop::cachedPlayer(0), actor = rd32(thought + 0x808);
+    if (!gu::inMem1(local) || !gu::inMem1(actor) || rd32(actor + 0x3c) != type ||
         rd8(local + 0xb4) != rd8(actor + 0xb4)) return;
     constexpr u32 modes[]{2, 4, 3};
     const u32 mode = modes[(message - 13) % 3];
@@ -266,7 +408,6 @@ void elementHit(u32 thought, u32 message) {
                    gu::rdf(local + 0x48) - gu::rdf(actor + 0x48),
                    gu::rdf(local + 0x4c) - gu::rdf(actor + 0x4c)) > 1600.f) return;
     const auto now = std::chrono::steady_clock::now();
-    const auto [type, row] = placement->second;
     const u32 room = rd8(actor + 0xb4), map = rd32(VA(0x804D80C8));
     for (const auto& hit : sentHits)
         if (hit.map == map && hit.room == room && hit.type == type && hit.row == row &&
@@ -278,14 +419,22 @@ void elementHit(u32 thought, u32 message) {
 
 void ghostEvent(u32 thought, u32 message) {
     if (!gu::inMem1(thought)) return;
-    auto it = ghosts.find(rd32(thought + 0x80c));
-    if (it == ghosts.end()) it = ghosts.find(thought);
+    auto it = findGhost(thought);
+    if (it == ghosts.end() && relay() && ver::pal()) {
+        const u32 actor = rd32(thought + 0x808);
+        const u32 map = rd32(VA(0x804D80C8));
+        if (map >= 9 && map <= 13 && gu::inMem1(actor) && arenaBoss(rd32(actor + 0x3c))) {
+            majorGhostSpawn(thought, rd32(actor + 0x3c));
+            it = findGhost(thought);
+        }
+    }
     if (it == ghosts.end()) return;
     auto& ghost = it->second;
     if (!bindGhostActor(ghost, thought)) return;
     // EnThought message 3 finishes the capture and releases the encounter
     // bookkeeping. Message 4 can arrive during the suction sequence.
-    if (message == 3 && !ghost.captured) {
+    if (message == 2 && !replayingBeam) ghost.lastBeam = std::chrono::steady_clock::now();
+    if (message == 3 && !arenaBoss(ghost.type) && !ghost.captured) {
         for (u32 axis = 0; axis < 3; ++axis)
             ghost.position[axis] = rd32(ghost.actor + 0x44 + 4 * axis);
         ghost.hp = 0;
@@ -299,9 +448,9 @@ HLE(fn_800E83A0__14unkEnCharacterFv) {
     const u32 thought = c.r[3];
     if (relay() && gu::inMem1(thought)) {
         if (thought == completingRemoteThought) return;
-        const auto it = ghosts.find(rd32(thought + 0x80c));
+        const auto it = findGhost(thought);
         if (it != ghosts.end() && !it->second.localTest && it->second.captured && it->second.thought == thought) {
-            if (!it->second.acknowledged) it->second.rewardRequested = true;
+            if (!it->second.rewardDelivered) it->second.rewardRequested = true;
             return;
         }
     }
@@ -652,7 +801,7 @@ public:
                           rd32(local + 0x44), rd32(local + 0x48), rd32(local + 0x4C), rd32(local + 0x88),
                           u32(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count())};
             if (relay()) {
-                packet[0] = 0x4c4d5034;
+                packet[0] = 0x4c4d5035;
                 static const std::string_view name = std::getenv("LM_ONLINE_NAME") ? std::getenv("LM_ONLINE_NAME") : "Luigi";
                 for (size_t i=0; i<std::min<size_t>(16,name.size()); ++i)
                     packet[9+i/4] |= u32(u8(name[i])) << (24-8*(i%4));
@@ -716,21 +865,29 @@ public:
                     for (auto& field : voice) field = htonl(field);
                     send(socket_, reinterpret_cast<const char*>(voice.data()), sizeof(voice), 0);
                 }
-                for (auto& [pool, ghost] : ghosts) {
+                for (auto& [key, ghost] : ghosts) {
                     if (ghost.acknowledged || ghost.localTest) continue;
-                    if (!ghost.captured && !bindGhostActor(ghost, rd32(pool))) continue;
+                    if (!ghost.captured && !bindGhostActor(ghost, ghostThought(key, ghost))) continue;
                     if (!ghost.actor || ghost.room != room) continue;
+                    u32 combat = (ghost.captured ? kCaptured : 0) | (ghost.major ? kMajor : 0);
                     if (!ghost.captured) {
-                        if (rd32(pool) != ghost.thought || rd32(ghost.thought+0x808) != ghost.actor) continue;
-                        const u32 hp = rd16(ghost.actor+0xfc);
-                        if (hp >= 100) continue;
+                        const u32 hp = rd16(ghost.actor + 0xfc);
+                        const u32 actorFlags = rd32(ghost.actor + 0x40);
+                        if (!ghost.major && hp >= 100) continue;
+                        if (actorFlags & 0x6000) continue;  // dormant pool members never vote on HP
                         ghost.hp = hp;
-                        for (int i=0;i<3;++i) ghost.position[i]=rd32(ghost.actor+0x44+4*i);
+                        if (now - ghost.lastSuction < std::chrono::milliseconds(140)) combat |= kSuction;
+                        if (now - ghost.lastBeam < std::chrono::milliseconds(100)) combat |= kBeam;
+                        const u32 alpha = rd8(ghost.actor + 0xe3);
+                        if (alpha) combat |= kVisibleBody | (alpha << 8);
+                        combat |= ghostPhase(ghost.thought) << 16;
+                        if (rd32(ghost.thought + 0x950) == 1) combat |= kTargetsPartner;
+                        for (int i = 0; i < 3; ++i) ghost.position[i] = rd32(ghost.actor + 0x44 + 4*i);
                     }
-                    std::array<u32,11> state{0x4c4d4732,sequence_,map,ghost.room,ghost.type,ghost.row,
-                        ghost.hp,u32(ghost.captured),ghost.position[0],ghost.position[1],ghost.position[2]};
-                    for (auto& word : state) word=htonl(word);
-                    send(socket_,reinterpret_cast<const char*>(state.data()),sizeof(state),0);
+                    std::array<u32, 11> state{kGhostReport, sequence_, map, ghost.room, ghost.type, ghost.row,
+                        ghost.hp, combat, ghost.position[0], ghost.position[1], ghost.position[2]};
+                    for (auto& word : state) word = htonl(word);
+                    send(socket_, reinterpret_cast<const char*>(state.data()), sizeof(state), 0);
                 }
                 if (const u32 record = mansionRoom(map, room); record) {
                     u32 flags = (rd8(record + 6) & 0x80) ? kRoomLit : 0;
@@ -836,34 +993,51 @@ public:
                 continue;
             }
             if (relay() && size == 44) {
-                for (int i=0;i<11;++i) packet[i]=ntohl(packet[i]);
-                if (packet[0]!=0x4c4d5232 || packet[2]!=map || packet[3]!=rd8(local+0xb4) ||
-                    sequence_-packet[1]>15 || packet[6]>=100 || packet[7]>7) continue;
-                bool finite=true;
-                for (int i=8;i<11;++i) finite &= std::abs(std::bit_cast<float>(packet[i]))<=1e6f;
+                for (int i = 0; i < 11; ++i) packet[i] = ntohl(packet[i]);
+                if (packet[0] != kGhostReply || packet[2] != map || packet[3] != rd8(local + 0xb4) ||
+                    sequence_ - packet[1] > 15 || packet[6] > 32767 ||
+                    (packet[7] & ~(kCombatBits | kCaptured | kGhostOwner | kCaptureReward | kCooperativePull))) continue;
+                bool finite = true;
+                for (int i = 8; i < 11; ++i) finite &= std::abs(std::bit_cast<float>(packet[i])) <= 1e6f;
                 if (!finite) continue;
-                for (auto& [pool,g] : ghosts) {
-                    if (g.type!=packet[4] || g.row!=packet[5] || g.room!=packet[3] || !g.actor ||
-                        (g.lastReply && s32(packet[1]-g.lastReply)<=0)) continue;
-                    g.lastReply=packet[1];
+                for (auto& [key, g] : ghosts) {
+                    if (g.localTest || g.type != packet[4] || g.row != packet[5] || g.room != packet[3] ||
+                        !g.actor || g.major != !!(packet[7] & kMajor) ||
+                        (g.lastReply && s32(packet[1] - g.lastReply) <= 0)) continue;
+                    g.lastReply = packet[1];
                     if (g.captured) {
-                        g.acknowledged = (packet[7] & 1) != 0;
-                        g.rewardGranted = (packet[7] & 4) != 0;
+                        g.acknowledged = (packet[7] & kCaptured) != 0;
+                        g.rewardGranted = (packet[7] & kCaptureReward) != 0;
                         continue;
                     }
-                    if (rd32(pool)!=g.thought || rd32(g.thought+0x808)!=g.actor) continue;
-                    const u32 hp=std::min(packet[6],rd16(g.actor+0xfc));
-                    wr16(g.actor+0xfc,hp);
-                    wr32(g.thought+0x89c,hp);
-                    if (!(packet[7]&2))
-                        for (int i=0;i<3;++i) wr32(g.actor+0x44+4*i,packet[8+i]);
-                    if (packet[7] & 1) g.pendingFinish = true;
+                    if (ghostThought(key, g) != g.thought || rd32(g.thought + 0x808) != g.actor) continue;
+                    const bool owner = (packet[7] & kGhostOwner) != 0;
+                    const bool samePhase = ghostPhase(g.thought) == ((packet[7] >> 16) & 255);
+                    if (!g.major || samePhase) {
+                        // Native portrait/boss death must run through the local damage path.
+                        const u32 hp = std::min(std::max(g.major ? 1u : 0u, packet[6]), rd16(g.actor + 0xfc));
+                        wr16(g.actor + 0xfc, hp);
+                        wr32(g.thought + 0x89c, hp);
+                    }
+                    g.remoteStateTime = owner ? Clock::time_point{} : now;
+                    g.remoteCombat = packet[7];
+                    g.lastCombatReply = now;
+                    g.remoteBeamTime = (packet[7] & kBeam) ? now : Clock::time_point{};
+                    if (!owner && (!g.major || samePhase)) {
+                        for (int i = 0; i < 3; ++i) wr32(g.actor + 0x44 + 4*i, packet[8+i]);
+                    }
+                    if (!owner && (!g.major || samePhase) && lastReceive_ != Clock::time_point{} &&
+                        now - lastReceive_ < std::chrono::milliseconds(500) && latest_[2] == map &&
+                        latest_[3] == g.room && now - g.lastSuction >= std::chrono::milliseconds(140) &&
+                        rd32(g.thought + 0x950) <= 1)
+                        wr32(g.thought + 0x950, (packet[7] & kTargetsPartner) ? 0u : 1u);
+                    if (!arenaBoss(g.type) && (packet[7] & kCaptured)) g.pendingFinish = true;
                 }
                 continue;
             }
             if (size != (relay() ? int(sizeof(packet)) : 36)) continue;
             for (auto& field : packet) field = ntohl(field);
-            if (packet[0] != (relay() ? 0x4c4d5034u : kMagic) || packet[3] > 255) continue;
+            if (packet[0] != (relay() ? 0x4c4d5035u : kMagic) || packet[3] > 255) continue;
             const u32 age = sequence_ - packet[1];
             if (age > 15 || (now - lastReceive_ < std::chrono::milliseconds(500) &&
                              latest_[2] == packet[2] && latest_[3] == packet[3] &&
@@ -1023,7 +1197,15 @@ public:
             if (!hit.message || hit.map != map || hit.room != room ||
                 now - hit.time >= std::chrono::milliseconds(150)) continue;
             u32 target = 0;
+            for (const auto& [key, ghost] : ghosts) {
+                if (ghost.type == hit.type && ghost.row == hit.row && ghost.room == room && !ghost.captured &&
+                    ghostThought(key, ghost) == ghost.thought && rd32(ghost.thought + 0x808) == ghost.actor) {
+                    target = ghost.thought;
+                    break;
+                }
+            }
             for (const auto& [pool, placement] : placements) {
+                if (target) break;
                 if (placement.type != hit.type || placement.row != hit.row) continue;
                 const u32 thought = rd32(pool);
                 if (!gu::inMem1(thought) || rd32(thought + 0x80c) != pool) continue;
@@ -1141,7 +1323,7 @@ public:
     void applyRoomLight(Ctx& c, u32 record, u32 room) const {
         if (!(sharedRoomFlags_ & kRoomLit) || (rd8(record + 6) & 0x80)) return;
         for (const auto& [pool, ghost] : ghosts)
-            if (ghost.room == room && ghost.actor && !ghost.captured && rd32(pool) == ghost.thought) return;
+            if (!ghost.major && ghost.room == room && ghost.actor && !ghost.captured && ghostThought(pool, ghost) == ghost.thought) return;
         // The native setter updates the light blend and the mansion's save data,
         // and ignores the request while the blackout is active.
         if (const u32 setter = GU_SYM("fn_80018AEC")) gu::call(c, setter, {record});
@@ -1249,11 +1431,49 @@ private:
     Packet latest_{};
 };
 
+void updateGhostTargets(u32 local, u32 puppet, bool together) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& [key, ghost] : ghosts) {
+        if (ghost.localTest || !ghost.actor || ghost.captured || ghost.room != rd8(local + 0xb4) ||
+            ghostThought(key, ghost) != ghost.thought || rd32(ghost.thought + 0x808) != ghost.actor ||
+            rd32(ghost.thought + 0x950) > 1 || now - ghost.remoteStateTime < std::chrono::milliseconds(180)) continue;
+        if (!together || now - ghost.lastSuction < std::chrono::milliseconds(140)) {
+            wr32(ghost.thought + 0x950, 0);
+            continue;
+        }
+        const auto distance = [&](u32 player) {
+            const float dx = gu::rdf(player + 0x44) - gu::rdf(ghost.actor + 0x44);
+            const float dz = gu::rdf(player + 0x4c) - gu::rdf(ghost.actor + 0x4c);
+            return dx*dx + dz*dz;
+        };
+        // A small margin keeps a ghost from switching targets as players cross.
+        const float localDist = distance(local), remoteDist = distance(puppet);
+        if (remoteDist + 2500.0f < localDist) wr32(ghost.thought + 0x950, 1);
+        else if (localDist + 2500.0f < remoteDist) wr32(ghost.thought + 0x950, 0);
+    }
+}
+
+void applySharedBeam(Ctx& c, u32 room) {
+    // CharacterEvent 2 uses the game's own stun timer and Heart/HP effects.
+    // Avoid reporting the replay as another player's flashlight sample.
+    static const u32 event = hleAlloc(0x40, 8);
+    if (!event) return;
+    std::memset(hostp(event), 0, 0x40);
+    wr32(event, 2);
+    for (auto& [key, ghost] : ghosts) {
+        if (ghost.major || ghost.room != room || ghost.captured ||
+            ghostThought(key, ghost) != ghost.thought || !remoteGhostBeam(ghost.thought)) continue;
+        replayingBeam = true;
+        gu::call(c, GU_SYM("fn_800C0F08"), {ghost.thought, event});
+        replayingBeam = false;
+    }
+}
+
 void finishRemoteCaptures(Ctx& c, u32 map, u32 room) {
     for (auto& [pool, ghost] : ghosts) {
         if (!ghost.pendingFinish || ghost.room != room) continue;
         ghost.pendingFinish = false;
-        if (ghost.captured || !bindGhostActor(ghost, rd32(pool))) continue;
+        if (ghost.captured || !bindGhostActor(ghost, ghostThought(pool, ghost))) continue;
         const u32 thought = ghost.thought;
         const u32 row = ghost.row;
         static const u32 event = hleAlloc(0x40, 8);
@@ -1277,7 +1497,9 @@ void grantCaptureRewards(Ctx& c, u32 room) {
     for (auto& [pool, ghost] : ghosts) {
         if (!ghost.rewardRequested || !ghost.acknowledged || ghost.room != room) continue;
         ghost.rewardRequested = false;
-        if (!ghost.rewardGranted || rd32(pool) != ghost.thought) continue;
+        if (!ghost.rewardGranted || ghost.rewardDelivered || ghostThought(pool, ghost) != ghost.thought ||
+            rd32(ghost.thought + 0x808) != ghost.actor) continue;
+        ghost.rewardDelivered = true;
         Ctx saved = c;
         c.r[3] = ghost.thought;
         callOriginal(c, "fn_800E83A0__14unkEnCharacterFv");
@@ -1423,6 +1645,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
     const bool received = local && (visible || relay()) && client().update(map, local, visible);
     if (visible && relay()) {
         const u32 room = rd8(local + 0xB4);
+        applySharedBeam(c, room);
         grantCaptureRewards(c, room);
         finishRemoteCaptures(c, map, room);
         client().playElementHits(c, map, room);
@@ -1440,6 +1663,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         client().applyPose(local, puppet);
         if (livePeer) client().applyAim(puppet);
     }
+    if (relay() && local && visible) updateGhostTargets(local, puppet, livePeer);
     if (relay()) client().playVoice(c, puppet, livePeer);
     const u32 flags = rd32(puppet + 0x40) | kStop | kNoCollision | kNoShadow;
     wr32(puppet + 0x40, livePeer ? flags & ~(kHide | kStop) : show ? flags & ~kHide : flags | kHide);

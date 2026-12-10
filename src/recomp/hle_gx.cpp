@@ -1673,8 +1673,12 @@ GXHLE(GXSetBlendMode) {
 GXHLE(GXSetDstAlpha) {
     // Ghost pass (fn_80060E70 pass 0x30): r21 is the ghost about to be drawn with this alpha
     // (ghost_lights.cpp: only ghosts actually drawn visibly give light).
-    if (c.lr == VA(0x800611C4) || c.lr == VA(0x800611D4)) ghostlights::onGhostDrawn(c.r[21], c.r[4] & 0xFF);
-    GXSetDstAlpha(GXBool(c.r[3]), u8(c.r[4]));
+    u32 alpha = c.r[4] & 0xff;
+    if (c.lr == VA(0x800611C4) || c.lr == VA(0x800611D4)) {
+        alpha = online::ghostDrawAlpha(c.r[21], alpha);
+        ghostlights::onGhostDrawn(c.r[21], alpha);
+    }
+    GXSetDstAlpha(GXBool(c.r[3]), u8(alpha));
 }
 GXHLE(GXSetFog) {
     gxAudit("GXSetFog type=%u start=%.1f end=%.1f near=%.1f far=%.1f", c.r[3], farg(c, 1), farg(c, 2), farg(c, 3), farg(c, 4));

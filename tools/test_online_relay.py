@@ -1,9 +1,12 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import unittest
 
 from online_relay import (
-    BOSSES, CANDLE, ELEMENT, GHOST, GHOST_UPDATE, KEYS, ROOM, VOICE,
-    action_reply, boss_reply, ghost_reply, key_reply, room_reply,
+    BEAM, BODY, BOSSES, CANDLE, CAPTURED, Checkpoint, COOPERATIVE_PULL, ELEMENT, GHOST, GHOST_UPDATE,
+    KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, VOICE,
+    action_reply, boss_reply, ghost_reply, key_reply, restored_captures, room_reply,
 )
 
 
@@ -26,10 +29,58 @@ class CaptureRewardTest(unittest.TestCase):
         self.assertEqual(report(a, 3, 94, 0, 1), (0, 7, 0))
 
 
+class CombatReplicationTest(unittest.TestCase):
+    def setUp(self):
+        self.a, self.b = ("127.0.0.1", 20100), ("127.0.0.1", 20101)
+        now = time.monotonic()
+        pose = (b"LMP5", 1, 2, 42, *([0] * 10))
+        self.peers = {self.a: (now, pose), self.b: (now, pose)}
+        self.ledger = {}
+
+    def send(self, player, seq, hp, flags, x=0, row=0x9381):
+        report = GHOST.pack(GHOST_UPDATE, seq, 2, 42, 11, row, hp, flags, x, 0, 0)
+        return GHOST.unpack(ghost_reply(self.ledger, player, report, self.peers))
+
+    def test_suction_keeps_one_owner_and_beam_goes_to_its_partner(self):
+        self.assertTrue(self.send(self.a, 1, 15, BODY | BEAM)[7] & OWNER)
+        reply = self.send(self.b, 1, 14, BODY | SUCTION, 18)
+        self.assertEqual(reply[6:9], (14, BODY | BEAM | OWNER | SUCTION, 18))
+        reply = self.send(self.a, 2, 12, BODY | SUCTION, 42)
+        self.assertEqual(reply[6:9], (12, BODY | SUCTION, 18))
+        self.assertEqual(self.send(self.b, 2, 13, BODY | SUCTION, 23)[6:9], (12, BODY | SUCTION | OWNER | COOPERATIVE_PULL, 23))
+
+    def test_major_hp_is_shared_only_in_matching_phase(self):
+        phase_one, phase_two = 1 << 16, 2 << 16
+        self.send(self.a, 1, 100, MAJOR | phase_one)
+        self.assertEqual(self.send(self.b, 1, 10, MAJOR | phase_two)[6], 100)
+        self.assertEqual(self.send(self.b, 2, 64, MAJOR | phase_one)[6], 64)
+        self.assertEqual(self.send(self.a, 2, 120, MAJOR | phase_two)[6], 120)
+
+    def test_checkpoint_round_trip_never_awards_a_restored_capture(self):
+        key = (0, 2, 42, 11, 0x9381)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "mansion.sqlite3"
+            db = Checkpoint(path)
+            db.write("capture", key, [MAJOR, 10, 0, 5])
+            db.write("room", (0, 42), 3)
+            db.write("keys", (0, 1), [1, 0, 0, 0, 0, 0, 0, 0])
+            db.write("boss", 0, 2)
+            db.close()
+            db = Checkpoint(path)
+            self.assertEqual(db.restore("room"), {(0, 42): 3})
+            self.assertEqual(db.restore("keys")[(0, 1)][0], 1)
+            self.assertEqual(db.restore("boss"), {0: 2})
+            self.ledger = restored_captures(db)
+            db.close()
+        response = self.send(self.b, 1, 100, MAJOR)
+        self.assertEqual(response[6:], (0, CAPTURED | MAJOR, 10, 0, 5))
+        self.assertEqual(self.send(self.b, 2, 0, CAPTURED | MAJOR)[7] & REWARD, 0)
+
+
 class SharedProgressTest(unittest.TestCase):
     @staticmethod
     def pose(seq, game_map=2, room=41, flags=0x80000000):
-        return (b"LMP4", seq, game_map, room, *([0] * 9), flags)
+        return (b"LMP5", seq, game_map, room, *([0] * 9), flags)
 
     def test_room_light_waits_for_matching_pose_and_survives_rejoin(self):
         ledger = {}

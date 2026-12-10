@@ -4,6 +4,8 @@ param(
     [string]$Mode = 'Menu',
     [string]$Server,
     [string]$PlayerName,
+    [ValidatePattern('^[A-Za-z0-9_-]{1,32}$')]
+    [string]$Session,
     [ValidateRange(1, 4)]
     [int]$GhostCount = 1
 )
@@ -55,6 +57,18 @@ if ($Mode -in 'Host', 'Join') {
     }
 }
 
+if ($Mode -in 'Host', 'Server') {
+    if ($interactive -and !$PSBoundParameters.ContainsKey('Session')) {
+        $Session = Read-Host 'Nom de la partie a sauvegarder ou reprendre [vide = temporaire]'
+    }
+    if ($Session) {
+        if ($Session -notmatch '^[A-Za-z0-9_-]{1,32}$') {
+            throw 'Le nom de partie doit contenir 1 a 32 lettres, chiffres, tirets ou underscores.'
+        }
+        $checkpoint = Join-Path $env:LOCALAPPDATA "LuigisMansion-Online\Sessions\$Session.sqlite3"
+    }
+}
+
 if ($Mode -ne 'Server') {
     $gamePath = Join-Path $root 'build\windows-clang\LuigisMansionRecomp.exe'
     if (!(Test-Path -LiteralPath $gamePath -PathType Leaf)) {
@@ -77,11 +91,14 @@ if ($Mode -in 'Host', 'Bot', 'Ghost', 'Server') {
     $serverPath = Join-Path $PSScriptRoot $serverScript
     $serverArgs = '-u "' + $serverPath + '"'
     if ($Mode -eq 'Ghost') { $serverArgs += ' --ghost' }
+    if ($checkpoint) { $serverArgs += ' --checkpoint "' + $checkpoint + '"' }
 }
 
 if ($Mode -eq 'Server') {
     Write-Host 'Relais LAN sur le port UDP 27621. Ctrl+C pour arreter.'
-    & $pythonPath -u $serverPath
+    $relayArgs = @('-u', $serverPath)
+    if ($checkpoint) { $relayArgs += @('--checkpoint', $checkpoint) }
+    & $pythonPath @relayArgs
     exit $LASTEXITCODE
 }
 

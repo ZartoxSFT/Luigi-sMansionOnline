@@ -363,14 +363,17 @@ HLE(fn_800C0F08) {
     if (msg == 2 && inMem1(self)) enh::onGhostInBeam(rd32(self + 0x808));  // realistic flashlight flare
     callOriginal(c, "fn_800C0F08");
     if (c.r[3] && msg >= 13 && msg <= 18) online::elementHit(self, msg);
-    if (msg == 21 && inMem1(self) && ghostlights::testForceLit(rd32(self + 0x808))) c.r[3] = 1;  // LM_GHOST_HUNT_BEAM
+    if (msg == 21 && inMem1(self) &&
+        (online::remoteGhostBeam(self) || ghostlights::testForceLit(rd32(self + 0x808)))) c.r[3] = 1;  // LM_GHOST_HUNT_BEAM
     if ((msg != 6 && msg != 7) || !inMem1(self)) return;
     const u32 actor = rd32(self + 0x808);
     if (!inMem1(actor) || rd32(actor + 0x3C) == 0) return;  // type 0: Luigi (both players, Mario)
     const float k = current().ghostHealthScale;
     gameplay::setGhostScale(self, k);
+    const bool onlinePortraits = online::enabled() && ver::pal();
+    const s32 idx = (msg == 7 && (k != 1.0f || onlinePortraits)) ? gameplay::portraitIndex(c, actor) : -1;
+    if (idx >= 0 && onlinePortraits) online::majorGhostSpawn(self, rd32(actor + 0x3c));
     if (k == 1.0f) return;
-    const s32 idx = msg == 7 ? gameplay::portraitIndex(c, actor) : -1;
     const s32 hp = rds16(actor + 0xFC);
     if (hp <= 0) return;
     const s32 scaled = gameplay::scaleUp(hp, k, 32767);
@@ -410,10 +413,13 @@ HLE(fn_800C08DC) {
 // (capture +0x98 = ghost HP - 1, ghost at capture +0x18). The strength scales the ticks: each
 // tick removes `strength` HP, with fractions carried over (per ghost).
 HLE(fn_80081BCC) {
-    const float k = current().vacuumStrength;
     const u32 cap = c.r[3];
     const u32 ghost = inMem1(cap) ? rd32(cap + 0x18) : 0;
-    if (inMem1(ghost)) ghostlights::onVacuumTick(ghost);  // ghost_lights.cpp
+    if (inMem1(ghost)) {
+        ghostlights::onVacuumTick(ghost);
+        online::ghostVacuumTick(ghost);
+    }
+    const float k = current().vacuumStrength + (online::ghostCooperativePull(ghost) ? 1.0f : 0.0f);
     if (k == 1.0f || !inMem1(ghost)) return hm::callWithFlag(c, "fn_80081BCC");
     const s32 before = rds16(ghost + 0xFC);
     hm::callWithFlag(c, "fn_80081BCC");
@@ -531,7 +537,13 @@ HLE(fn_800E58D4__Q24Koga9EnManagerFUlPQ24Koga8ToolDatal) {
     }
     const u32 row = c.r[6];
     callOriginal(c, "fn_800E58D4__Q24Koga9EnManagerFUlPQ24Koga8ToolDatal");
-    if ((online::enabled() || online::soloEliteTest()) && c.r[3]) online::ghostPlaced(c.r[3], type, row);
+    if ((online::enabled() || online::soloEliteTest()) && c.r[3]) {
+        const u32 pool = c.r[3];
+        const u32 thought = online::enabled() && ver::pal() && row < 0x8000 ? rd32(pool) : 0;
+        const u32 actor = inMem1(thought) ? rd32(thought + 0x808) : 0;
+        const bool major = inMem1(actor) && type > 1 && gameplay::portraitIndex(c, actor) >= 0;
+        online::ghostPlaced(pool, type, row, major);
+    }
 }
 
 // EnHeartItem setup (sets how much the heart heals, +0x238; 10/20/50). Safety net only: a heart

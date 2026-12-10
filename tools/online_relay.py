@@ -1,6 +1,11 @@
-"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP4)."""
+"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP5)."""
+from __future__ import annotations
 import argparse
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
 import socket
+import sqlite3
 import time
 import struct
 
@@ -8,14 +13,47 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 
 
 GHOST = struct.Struct("!8I3f")
-GHOST_UPDATE = int.from_bytes(b"LMG2", "big")
-GHOST_REPLY = int.from_bytes(b"LMR2", "big")
+GHOST_UPDATE = int.from_bytes(b"LMG3", "big")
+GHOST_REPLY = int.from_bytes(b"LMR3", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
 VOICE = struct.Struct("!4sIIIII")
 ELEMENT = struct.Struct("!4sIIIIIII")
 CANDLE = struct.Struct("!4sIIIIIfff")
+
+
+class Checkpoint:
+    def __init__(self, path):
+        self.db = None
+        self.saved = {}
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(path)
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS progress ("
+                "kind TEXT, identity TEXT, value TEXT, PRIMARY KEY (kind, identity))"
+            )
+            for kind, identity, value in self.db.execute("SELECT kind, identity, value FROM progress"):
+                key = json.loads(identity)
+                self.saved[kind, tuple(key) if isinstance(key, list) else key] = json.loads(value)
+
+    def restore(self, kind):
+        return {key: value for (category, key), value in self.saved.items() if category == kind}
+
+    def write(self, kind, key, value):
+        if self.db is None or self.saved.get((kind, key)) == value:
+            return
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO progress VALUES (?, ?, ?)",
+                (kind, json.dumps(key), json.dumps(value)),
+            )
+        self.saved[kind, key] = value
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
 
 
 def room_reply(ledger, data, pose):
@@ -71,55 +109,121 @@ def action_reply(data, sender, peer):
             return CANDLE.pack(b"LMF2", peer[1], game_map, room, ticket, state, x, y, z)
 
 
+CAPTURED, OWNER, REWARD = 1, 2, 4
+SUCTION, BEAM, BODY, MAJOR, TARGET_PARTNER = 8, 16, 32, 64, 128
+COOPERATIVE_PULL = 1 << 24
+ARENA_BOSSES = {64, 213, 220, 221}
+COMBAT_BITS = SUCTION | BEAM | BODY | MAJOR | TARGET_PARTNER | 0x00FFFF00
+
+
+@dataclass
+class GhostState:
+    hp: int
+    position: tuple
+    owner: tuple | None = None
+    combat: int = 0
+    captured: bool = False
+    captor: tuple | None = None
+    reports: dict = field(default_factory=dict)
+
+
 def ghost_reply(ledger, address, data, peers):
-    magic, seq, game_map, room, kind, row, hp, captured, x, y, z = GHOST.unpack(data)
-    if (magic != GHOST_UPDATE or room > 255 or row >= 65536 or hp >= 100
-            or captured > 1 or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
+    magic, seq, game_map, room, kind, row, hp, combat, x, y, z = GHOST.unpack(data)
+    pose = peers[address][1]
+    major = bool(combat & MAJOR)
+    captured = bool(combat & CAPTURED)
+    if (magic != GHOST_UPDATE or not 1 < kind < 0x29c8 // 0x1c or room > 255 or row >= 65536
+            or not 0 <= hp <= (32767 if major else 99) or (captured and kind in ARENA_BOSSES)
+            or combat & ~(COMBAT_BITS | CAPTURED)
+            or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
     placement = game_map, room, kind, row
-    key = ((peers[address][1][13] >> 8) & 3, *placement)
+    key = ((pose[13] >> 8) & 3, *placement)
     if key not in ledger:
         if len(ledger) >= 4096:
             return
-        ledger[key] = address, seq, hp, None, (x, y, z)
-    owner, previous, life, captor, position = ledger[key]
-    if captor is None:
-        owner_state = peers.get(owner)
-        if (owner_state is None or owner_state[1][2:4] != (game_map, room)
-                or owner_state[1][13] & 0x80
-                or time.monotonic() - owner_state[0] >= 0.5):
-            owner, previous, position = address, seq, (x, y, z)
-        if address == owner and 0 < (seq - previous) % (1 << 32) < (1 << 31):
-            previous, position = seq, (x, y, z)
-        if captured:
-            captor, position = address, (x, y, z)
-    life = 0 if captor is not None else min(hp, life)
-    ledger[key] = owner, previous, life, captor, position
-    flags = int(captor is not None) | (2 if address == owner else 0) | (4 if address == captor else 0)
-    return GHOST.pack(GHOST_REPLY, seq, *placement, life, flags, *position)
+        ledger[key] = GhostState(hp, (x, y, z), address, combat)
+    ghost = ledger[key]
+    if bool(ghost.combat & MAJOR) != major:
+        return
+    now = time.monotonic()
+    if not ghost.captured:
+        previous = ghost.reports.get(address)
+        fresh = previous is None or 0 < (seq - previous[0]) % (1 << 32) < (1 << 31)
+        if fresh:
+            ghost.reports[address] = (seq, now, combat)
+            # Addresses change after a reconnect. Only fresh same-room reports can
+            # retain ownership or influence the other player's flashlight state.
+            for other, (_, time_seen, _) in list(ghost.reports.items()):
+                peer = peers.get(other)
+                if (peer is None or peer[1][2:4] != (game_map, room)
+                        or (peer[1][13] & 0x380) != (pose[13] & 0x300)
+                        or now - time_seen >= 0.24):
+                    del ghost.reports[other]
+            owner_record = ghost.reports.get(ghost.owner)
+            wants_suction = bool(combat & SUCTION) and not major
+            if owner_record is None or (wants_suction and not owner_record[2] & SUCTION):
+                ghost.owner = address
+            if not major:
+                ghost.hp = min(hp, ghost.hp)
+            elif ((combat ^ ghost.combat) & 0xFF0000) == 0:
+                ghost.hp = min(hp, ghost.hp)
+            if address == ghost.owner:
+                if major and (combat ^ ghost.combat) & 0xFF0000:
+                    ghost.hp = hp
+                ghost.position, ghost.combat = (x, y, z), combat
+            if captured:
+                ghost.captured, ghost.captor, ghost.position, ghost.hp = True, address, (x, y, z), 0
+                ghost.reports.clear()
+    flags = (ghost.combat & (COMBAT_BITS & ~BEAM))
+    if any(other != address and report[2] & BEAM for other, report in ghost.reports.items()):
+        flags |= BEAM
+    if (not ghost.captured and address == ghost.owner and
+            sum(bool(report[2] & SUCTION) for report in ghost.reports.values()) == 2):
+        flags |= COOPERATIVE_PULL
+    if ghost.captured:
+        flags = CAPTURED | (ghost.combat & MAJOR)
+    flags |= (OWNER if address == ghost.owner else 0) | (REWARD if address == ghost.captor else 0)
+    return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
 
 
-def serve(server):
+def restored_captures(checkpoint):
+    # Captures restored from disk keep their class and don't pay another reward.
+    captures = {}
+    for key, value in checkpoint.restore("capture").items():
+        combat, *position = value
+        captures[key] = GhostState(0, tuple(position), combat=combat, captured=True)
+    return captures
+
+
+def serve(server, checkpoint):
     peers = {}
-    ledger = {}
-    rooms = {}
-    keys = {}
-    bosses = {}
+    ledger = restored_captures(checkpoint)
+    rooms = checkpoint.restore("room")
+    keys = checkpoint.restore("keys")
+    bosses = checkpoint.restore("boss")
     mismatch_reported = False
     while True:
         data, address = server.recvfrom(65535)
         now = time.monotonic()
+        had_peers = bool(peers)
         for peer, (arrival, _) in list(peers.items()):
             if now - arrival >= 5:
                 del peers[peer]
                 print(f"Joueur parti : {peer[0]}:{peer[1]}", flush=True)
         if len(peers) < 2:
             mismatch_reported = False
-        if not peers:
-            ledger.clear()
-            rooms.clear()
-            keys.clear()
-            bosses.clear()
+        if had_peers and not peers:
+            if checkpoint.db is None:
+                ledger.clear()
+                rooms.clear()
+                keys.clear()
+                bosses.clear()
+            else:
+                # A session saves durable results. An abandoned fight starts
+                # again from its native state when both players return.
+                ledger.clear()
+                ledger.update(restored_captures(checkpoint))
         if len(data) in (VOICE.size, ELEMENT.size, CANDLE.size):
             if address in peers:
                 for other, (arrival, remote) in peers.items():
@@ -132,30 +236,40 @@ def serve(server):
             if address in peers:
                 response = boss_reply(bosses, data, peers[address][1])
                 if response:
+                    settings = (peers[address][1][13] >> 8) & 3
+                    checkpoint.write("boss", settings, bosses[settings])
                     server.sendto(response, address)
             continue
         if len(data) == KEYS.size:
             if address in peers:
                 response = key_reply(keys, data, peers[address][1])
                 if response:
+                    key = (peers[address][1][13] >> 8) & 3, KEYS.unpack(data)[3]
+                    checkpoint.write("keys", key, keys[key])
                     server.sendto(response, address)
             continue
         if len(data) == ROOM.size:
             if address in peers:
                 response = room_reply(rooms, data, peers[address][1])
                 if response:
+                    key = (peers[address][1][13] >> 8) & 3, ROOM.unpack(data)[3]
+                    checkpoint.write("room", key, rooms[key])
                     server.sendto(response, address)
             continue
         if len(data) == GHOST.size:
             if address in peers and GHOST.unpack(data)[2:4] == peers[address][1][2:4]:
                 response = ghost_reply(ledger, address, data, peers)
                 if response:
+                    state = GHOST.unpack(response)
+                    if state[7] & 1:
+                        key = ((peers[address][1][13] >> 8) & 3, *state[2:6])
+                        checkpoint.write("capture", key, [state[7] & MAJOR, *state[8:11]])
                     server.sendto(response, address)
             continue
         if len(data) != PACKET.size:
             continue
         state = PACKET.unpack(data)
-        if state[0] != b"LMP4" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
+        if state[0] != b"LMP5" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
         if address not in peers and len(peers) >= 2:
             continue
@@ -182,13 +296,17 @@ def serve(server):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--checkpoint", type=Path, help="SQLite file for shared mansion progress")
     args = parser.parse_args()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.bind((args.bind, 27621))
+        checkpoint = Checkpoint(args.checkpoint)
         print(f"Luigi relay listening on {args.bind}:27621", flush=True)
         try:
-            serve(server)
+            serve(server, checkpoint)
         except KeyboardInterrupt:
             pass
+        finally:
+            checkpoint.close()
