@@ -288,7 +288,15 @@ HLE(fn_800B41E0) {
 // Chauncey's ball spawner: balls 0 and 1 of each volley start at z = +700 in the PAL hidden
 // mansion instead of -700 (ball 2 keeps z = -500). The spawn position is set again on the ball.
 HLE(fn_8009F1DC) {
-    if (ver::pal()) return hm::callWithoutFlag(c, "fn_8009F1DC");
+    if (ver::pal()) {
+        const u32 self = c.r[3];
+        const bool synced = online::prepareChaunceyVolley(self);
+        const u32 before = rd32(self + 0x1f4);
+        hm::callWithoutFlag(c, "fn_8009F1DC");
+        if (synced && before && rd32(self + 0x1f4) + 1 == before && std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+            log("[online] Chauncey replayed ball %u of 5", 6 - before);
+        return;
+    }
     if (!hm::palActive()) return callOriginal(c, "fn_8009F1DC");
     const u32 self = c.r[3];
     const u32 before = rd32(self + 0x1F4);

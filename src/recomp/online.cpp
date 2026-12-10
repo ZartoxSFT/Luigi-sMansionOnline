@@ -75,6 +75,9 @@ struct SharedGhost {
     bool rewardRequested{}, rewardGranted{}, rewardDelivered{};
     std::chrono::steady_clock::time_point lastSuction{}, lastBeam{}, remoteStateTime{}, lastCombatReply{};
     u32 remoteCombat{};
+    u16 bossPreviousPhase = 31, bossHeldPhase = 0xffff;
+    u8 bossRevision{}, bossAppliedRevision = 0xff, bossVolleyRemaining{};
+    std::chrono::steady_clock::time_point bossHoldStarted{};
     std::chrono::steady_clock::time_point remoteBeamTime{};
     std::array<u32,3> position{};
 };
@@ -118,8 +121,12 @@ constexpr u32 kPortraitRow = kGeneratedRow - 1;
 constexpr u32 kCaptured = 1, kGhostOwner = 2, kCaptureReward = 4;
 constexpr u32 kSuction = 8, kBeam = 16, kVisibleBody = 32, kMajor = 64, kTargetsPartner = 128;
 constexpr u32 kCooperativePull = 1u << 24;
+constexpr u32 kChaunceyAttack = 1u << 31, kBossPreviousMask = 31u << 25;
+constexpr u32 kBossAttackMask = kChaunceyAttack | kBossPreviousMask;
+constexpr u32 kChaunceyType = 64, kChaunceyMap = 10, kChaunceyStrategy = 0x803486c8;
+constexpr u16 kVolleySetup = 7, kVolley = 8, kVolleyRecovery = 9, kAfterVolley = 10;
 constexpr u32 kCombatBits = kSuction | kBeam | kVisibleBody | kMajor | kTargetsPartner | 0x00ffff00;
-constexpr u32 kGhostReport = 0x4c4d4733, kGhostReply = 0x4c4d5233;
+constexpr u32 kGhostReport = 0x4c4d4734, kGhostReply = 0x4c4d5234;
 
 bool smallSpecies(u32 type) {
     if (type >= 0x29c8 / 0x1c) return false;
@@ -148,6 +155,84 @@ u32 ghostThought(u32 key, const SharedGhost& ghost) {
 u32 ghostPhase(u32 thought) {
     const u32 strategy = rd32(thought + 0x800);
     return gu::inMem1(strategy) ? std::min(u32(rd16(strategy + 0xe)), 255u) : 255u;
+}
+
+// Verified against the PAL state table at 80348230. Cinematics,
+// capture states and death retain their native triggers.
+bool chaunceyAttackEdge(u16 from, u16 to) {
+    switch (from) {
+    case 2: return to == 3 || to == 4 || to == 5 || to == kVolleySetup;
+    case 4: return to == 2 || to == kVolleySetup;
+    case 5: return to == 2;
+    case 6: return to == 2 || to == kVolley;
+    case kVolleySetup: return to == kVolley;
+    case 9: return to == kAfterVolley;
+    case kAfterVolley: return to == 11;
+    case 11: return to == 2 || to == 6;
+    default: return false;
+    }
+}
+
+SharedGhost* chaunceyGhost(u32 strategy) {
+    if (!relay() || !ver::pal() || !gu::inMem1(strategy) || rd32(strategy) != kChaunceyStrategy ||
+        rd32(VA(0x804D80C8)) != kChaunceyMap) return nullptr;
+    const u32 thought = rd32(strategy + 4);
+    if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy) return nullptr;
+    const auto it = findGhost(thought);
+    if (it == ghosts.end() || it->second.type != kChaunceyType || it->second.thought != thought) return nullptr;
+    return &it->second;
+}
+
+bool followChauncey(const SharedGhost& ghost) {
+    return livePeer && (ghost.remoteCombat & kChaunceyAttack) &&
+        std::chrono::steady_clock::now() - ghost.remoteStateTime < std::chrono::milliseconds(220);
+}
+
+bool holdChaunceyPhase(u32 strategy, SharedGhost& ghost, u16 phase) {
+    if (ghost.bossHeldPhase != phase) ghost.bossHeldPhase = 0xffff;
+    if (!followChauncey(ghost) || gu::inMem1(rd32(strategy + 0x14))) return false;
+
+    const u16 canonical = u16((ghost.remoteCombat >> 16) & 255u);
+    const u16 departure = u16((ghost.remoteCombat >> 25) & 31u);
+    const u8 revision = u8((ghost.remoteCombat >> 11) & 31u);
+    const u16 pending = rd16(strategy + 0xc);
+    const bool canonicalRecovering = departure == kVolley &&
+        (canonical == kVolleyRecovery || canonical == kAfterVolley);
+    if (phase == kVolley && (canonical == kVolley || canonicalRecovering)) {
+        const u32 remaining = rd32(strategy + 0x1f4);
+        const u32 expected = (ghost.remoteCombat >> 8) & 7;
+        if (remaining <= 5 && (pending == 0xffff || pending == kVolleyRecovery || pending == kAfterVolley)) {
+            // Keep the volley behaviour running while the owner is still firing
+            // or while this side has releases to replay. Holding the entire
+            // strategy here would also stop the native ball spawner.
+            if (canonicalRecovering && remaining <= expected) wr16(strategy + 0xc, canonical);
+            else wr16(strategy + 0xc, 0xffff);
+        }
+        return false;
+    }
+    if (pending != 0xffff && !chaunceyAttackEdge(phase, pending)) return false;
+    if (phase != canonical && departure == phase && ghost.bossAppliedRevision != revision &&
+        chaunceyAttackEdge(phase, canonical)) {
+        if (canonical == kVolleySetup) wr32(strategy + 0x1f4, 5);
+        const u32 balls = rd32(strategy + 0x1f4);
+        if (canonical != kVolley || (balls > 0 && balls <= 5)) {
+            wr16(strategy + 0xc, canonical);
+            ghost.bossAppliedRevision = revision;
+            ghost.bossHeldPhase = 0xffff;
+            if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+                log("[online] Chauncey followed native phase %u -> %u", phase, canonical);
+        }
+        return false;
+    }
+    if (pending == 0xffff || phase != canonical) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (ghost.bossHeldPhase != phase) {
+        ghost.bossHeldPhase = phase;
+        ghost.bossHoldStarted = now;
+    }
+    // A brief upper bound lets the local fight recover if the last state was
+    // dropped or the authority entered a cinematic instead.
+    return now - ghost.bossHoldStarted < std::chrono::milliseconds(550);
 }
 
 u32 eliteHash(u32 value) {
@@ -193,6 +278,23 @@ u32 eliteColor(u32 actor) {
         return ghost.color;
     }
     return 0;
+}
+
+HLE(update__22EnemyStrategyDecoratorFv) {
+    // Chauncey uses the decorator's inlined phase update in PAL.
+    const u32 strategy = c.r[3];
+    auto* chauncey = chaunceyGhost(strategy);
+    const u16 previous = chauncey ? rd16(strategy + 0xe) : 0xffff;
+    if (chauncey && holdChaunceyPhase(strategy, *chauncey, previous)) return;
+    const bool tracked = chauncey != nullptr;
+    callOriginal(c, "update__22EnemyStrategyDecoratorFv");
+    if (tracked)
+        if (auto* current = chaunceyGhost(strategy); current && previous != rd16(strategy + 0xe)) {
+            current->bossPreviousPhase = previous < 23 ? previous : 31;
+            current->bossRevision = (current->bossRevision + 1) & 31;
+            if (previous == kVolley)
+                current->bossVolleyRemaining = u8(std::min(rd32(strategy + 0x1f4), 5u));
+        }
 }
 
 HLE(update__13EnemyStrategyFv) {
@@ -337,6 +439,30 @@ void ghostPlaced(u32 pool, u32 type, u32 row, bool major) {
     bindGhostActor(ghost, rd32(pool));
     if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
         log("[online] ghost placement type %u: pool %08x, row %u, major %u", type, pool, row, unsigned(major));
+}
+
+bool prepareChaunceyVolley(u32 strategy) {
+    auto* ghost = chaunceyGhost(strategy);
+    if (!ghost || !followChauncey(*ghost) || rd16(strategy + 0xe) != kVolley) return false;
+    const u32 phase = (ghost->remoteCombat >> 16) & 255;
+    const u32 departure = (ghost->remoteCombat >> 25) & 31;
+    if (phase != kVolley && !(departure == kVolley && (phase == kVolleyRecovery || phase == kAfterVolley))) return false;
+    const u32 remaining = rd32(strategy + 0x1f4);
+    if (remaining == 0 || remaining > 5) return false;
+    const u32 expected = (ghost->remoteCombat >> 8) & 7;
+    const float threshold = float(67 + 30 * (5 - remaining));
+    const u32 lane = (5 - remaining) % 3;
+    if (!gu::inMem1(rd32(strategy + 0x210 + 4*lane)) ||
+        !gu::inMem1(rd32(strategy + 0x21c + 4*lane))) return false;
+    if (remaining <= expected) {
+        // Preserve the native motion update but hold immediately before the release.
+        if (gu::rdf(strategy + 0x1ec) >= threshold - 1.0f) gu::wrf(strategy + 0x1ec, threshold - 2.0f);
+        return false;
+    }
+    // Let the original routine spawn exactly one ball, including its effect,
+    // start position, animation, and final transition to recovery.
+    gu::wrf(strategy + 0x1ec, threshold);
+    return true;
 }
 
 void ghostVacuumTick(u32 actor) {
@@ -801,7 +927,7 @@ public:
                           rd32(local + 0x44), rd32(local + 0x48), rd32(local + 0x4C), rd32(local + 0x88),
                           u32(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count())};
             if (relay()) {
-                packet[0] = 0x4c4d5035;
+                packet[0] = 0x4c4d5036;
                 static const std::string_view name = std::getenv("LM_ONLINE_NAME") ? std::getenv("LM_ONLINE_NAME") : "Luigi";
                 for (size_t i=0; i<std::min<size_t>(16,name.size()); ++i)
                     packet[9+i/4] |= u32(u8(name[i])) << (24-8*(i%4));
@@ -878,9 +1004,21 @@ public:
                         ghost.hp = hp;
                         if (now - ghost.lastSuction < std::chrono::milliseconds(140)) combat |= kSuction;
                         if (now - ghost.lastBeam < std::chrono::milliseconds(100)) combat |= kBeam;
-                        const u32 alpha = rd8(ghost.actor + 0xe3);
-                        if (alpha) combat |= kVisibleBody | (alpha << 8);
-                        combat |= ghostPhase(ghost.thought) << 16;
+                        const u32 phase = ghostPhase(ghost.thought);
+                        combat |= phase << 16;
+                        const u32 strategy = rd32(ghost.thought + 0x800);
+                        if (ghost.type == kChaunceyType && map == kChaunceyMap && phase < 23 &&
+                            gu::inMem1(strategy) && rd32(strategy) == kChaunceyStrategy) {
+                            const bool afterVolley = ghost.bossPreviousPhase == kVolley &&
+                                (phase == kVolleyRecovery || phase == kAfterVolley);
+                            const u32 remaining = phase == kVolley ? std::min(rd32(strategy + 0x1f4), 5u)
+                                : afterVolley ? ghost.bossVolleyRemaining : 0u;
+                            combat |= kChaunceyAttack | (u32(ghost.bossPreviousPhase) << 25) |
+                                (u32(ghost.bossRevision) << 11) | (remaining << 8);
+                        } else {
+                            const u32 alpha = rd8(ghost.actor + 0xe3);
+                            if (alpha) combat |= kVisibleBody | (alpha << 8);
+                        }
                         if (rd32(ghost.thought + 0x950) == 1) combat |= kTargetsPartner;
                         for (int i = 0; i < 3; ++i) ghost.position[i] = rd32(ghost.actor + 0x44 + 4*i);
                     }
@@ -996,7 +1134,7 @@ public:
                 for (int i = 0; i < 11; ++i) packet[i] = ntohl(packet[i]);
                 if (packet[0] != kGhostReply || packet[2] != map || packet[3] != rd8(local + 0xb4) ||
                     sequence_ - packet[1] > 15 || packet[6] > 32767 ||
-                    (packet[7] & ~(kCombatBits | kCaptured | kGhostOwner | kCaptureReward | kCooperativePull))) continue;
+                    (packet[7] & ~(kCombatBits | kCaptured | kGhostOwner | kCaptureReward | kCooperativePull | kBossAttackMask))) continue;
                 bool finite = true;
                 for (int i = 8; i < 11; ++i) finite &= std::abs(std::bit_cast<float>(packet[i])) <= 1e6f;
                 if (!finite) continue;
@@ -1020,6 +1158,7 @@ public:
                         wr32(g.thought + 0x89c, hp);
                     }
                     g.remoteStateTime = owner ? Clock::time_point{} : now;
+                    if (owner && g.type == kChaunceyType) g.bossAppliedRevision = 0xff;
                     g.remoteCombat = packet[7];
                     g.lastCombatReply = now;
                     g.remoteBeamTime = (packet[7] & kBeam) ? now : Clock::time_point{};
@@ -1037,7 +1176,7 @@ public:
             }
             if (size != (relay() ? int(sizeof(packet)) : 36)) continue;
             for (auto& field : packet) field = ntohl(field);
-            if (packet[0] != (relay() ? 0x4c4d5035u : kMagic) || packet[3] > 255) continue;
+            if (packet[0] != (relay() ? 0x4c4d5036u : kMagic) || packet[3] > 255) continue;
             const u32 age = sequence_ - packet[1];
             if (age > 15 || (now - lastReceive_ < std::chrono::milliseconds(500) &&
                              latest_[2] == packet[2] && latest_[3] == packet[3] &&

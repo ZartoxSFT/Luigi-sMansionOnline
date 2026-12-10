@@ -1,4 +1,4 @@
-"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP5)."""
+"""Two-player UDP relay for Luigi's Mansion Recompiled (LMP6)."""
 from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
@@ -13,8 +13,8 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 
 
 GHOST = struct.Struct("!8I3f")
-GHOST_UPDATE = int.from_bytes(b"LMG3", "big")
-GHOST_REPLY = int.from_bytes(b"LMR3", "big")
+GHOST_UPDATE = int.from_bytes(b"LMG4", "big")
+GHOST_REPLY = int.from_bytes(b"LMR4", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
@@ -113,6 +113,8 @@ CAPTURED, OWNER, REWARD = 1, 2, 4
 SUCTION, BEAM, BODY, MAJOR, TARGET_PARTNER = 8, 16, 32, 64, 128
 COOPERATIVE_PULL = 1 << 24
 ARENA_BOSSES = {64, 213, 220, 221}
+CHAUNCEY_ATTACK, CHAUNCEY_PREVIOUS_MASK = 1 << 31, 31 << 25
+BOSS_ATTACK_BITS = CHAUNCEY_ATTACK | CHAUNCEY_PREVIOUS_MASK
 COMBAT_BITS = SUCTION | BEAM | BODY | MAJOR | TARGET_PARTNER | 0x00FFFF00
 
 
@@ -134,9 +136,17 @@ def ghost_reply(ledger, address, data, peers):
     captured = bool(combat & CAPTURED)
     if (magic != GHOST_UPDATE or not 1 < kind < 0x29c8 // 0x1c or room > 255 or row >= 65536
             or not 0 <= hp <= (32767 if major else 99) or (captured and kind in ARENA_BOSSES)
-            or combat & ~(COMBAT_BITS | CAPTURED)
+            or combat & ~(COMBAT_BITS | CAPTURED | BOSS_ATTACK_BITS)
             or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
+    if combat & BOSS_ATTACK_BITS:
+        phase = (combat >> 16) & 255
+        previous = (combat >> 25) & 31
+        remaining = (combat >> 8) & 7
+        if (not combat & CHAUNCEY_ATTACK or not major or (game_map, kind, row) != (10, 64, 0x7fff)
+                or phase >= 23 or (previous >= 23 and previous != 31) or remaining > 5
+                or (remaining and phase != 8 and not (previous == 8 and phase in (9, 10)))):
+            return
     placement = game_map, room, kind, row
     key = ((pose[13] >> 8) & 3, *placement)
     if key not in ledger:
@@ -175,7 +185,7 @@ def ghost_reply(ledger, address, data, peers):
             if captured:
                 ghost.captured, ghost.captor, ghost.position, ghost.hp = True, address, (x, y, z), 0
                 ghost.reports.clear()
-    flags = (ghost.combat & (COMBAT_BITS & ~BEAM))
+    flags = (ghost.combat & ((COMBAT_BITS & ~BEAM) | BOSS_ATTACK_BITS))
     if any(other != address and report[2] & BEAM for other, report in ghost.reports.items()):
         flags |= BEAM
     if (not ghost.captured and address == ghost.owner and
@@ -269,7 +279,7 @@ def serve(server, checkpoint):
         if len(data) != PACKET.size:
             continue
         state = PACKET.unpack(data)
-        if state[0] != b"LMP5" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
+        if state[0] != b"LMP6" or not all(abs(v) <= 1_000_000 for v in state[4:7]):
             continue
         if address not in peers and len(peers) >= 2:
             continue

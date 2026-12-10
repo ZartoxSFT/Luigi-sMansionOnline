@@ -4,7 +4,7 @@ import time
 import unittest
 
 from online_relay import (
-    BEAM, BODY, BOSSES, CANDLE, CAPTURED, Checkpoint, COOPERATIVE_PULL, ELEMENT, GHOST, GHOST_UPDATE,
+    BEAM, BODY, BOSSES, CANDLE, CAPTURED, CHAUNCEY_ATTACK, Checkpoint, COOPERATIVE_PULL, ELEMENT, GHOST, GHOST_UPDATE,
     KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, VOICE,
     action_reply, boss_reply, ghost_reply, key_reply, restored_captures, room_reply,
 )
@@ -33,7 +33,7 @@ class CombatReplicationTest(unittest.TestCase):
     def setUp(self):
         self.a, self.b = ("127.0.0.1", 20100), ("127.0.0.1", 20101)
         now = time.monotonic()
-        pose = (b"LMP5", 1, 2, 42, *([0] * 10))
+        pose = (b"LMP6", 1, 2, 42, *([0] * 10))
         self.peers = {self.a: (now, pose), self.b: (now, pose)}
         self.ledger = {}
 
@@ -55,6 +55,31 @@ class CombatReplicationTest(unittest.TestCase):
         self.assertEqual(self.send(self.b, 1, 10, MAJOR | phase_two)[6], 100)
         self.assertEqual(self.send(self.b, 2, 64, MAJOR | phase_one)[6], 64)
         self.assertEqual(self.send(self.a, 2, 120, MAJOR | phase_two)[6], 120)
+
+    def test_only_chauncey_authority_controls_volley_snapshot(self):
+        for address, (arrival, pose) in self.peers.items():
+            self.peers[address] = arrival, (*pose[:2], 10, 0, *pose[4:])
+
+        def send(player, sequence, flags, kind=64):
+            data = GHOST.pack(GHOST_UPDATE, sequence, 10, 0, kind, 0x7fff, 100, flags, 0, 0, 0)
+            response = ghost_reply(self.ledger, player, data, self.peers)
+            return GHOST.unpack(response)[7] if response else None
+
+        def volley(remaining, phase=8, previous=7):
+            return MAJOR | CHAUNCEY_ATTACK | (previous << 25) | (phase << 16) | (3 << 11) | (remaining << 8)
+
+        self.assertEqual(send(self.a, 1, volley(5)), OWNER | volley(5))
+        self.assertEqual(send(self.b, 1, volley(3)), volley(5))
+        self.assertEqual(send(self.a, 2, volley(4)), OWNER | volley(4))
+        end = volley(0, phase=10, previous=8)
+        self.assertEqual(send(self.a, 3, end), OWNER | end)
+        self.assertEqual(send(self.b, 2, volley(4)), end)
+        self.assertIsNone(send(self.b, 3, volley(7)))
+        self.assertIsNone(send(self.b, 3, volley(1, phase=10)))
+        early_recovery = volley(2, phase=9, previous=8)
+        self.assertEqual(send(self.a, 4, early_recovery), OWNER | early_recovery)
+        self.assertEqual(send(self.b, 3, volley(4)), early_recovery)
+        self.assertIsNone(send(self.b, 3, volley(3), kind=213))
 
     def test_checkpoint_round_trip_never_awards_a_restored_capture(self):
         key = (0, 2, 42, 11, 0x9381)
@@ -80,7 +105,7 @@ class CombatReplicationTest(unittest.TestCase):
 class SharedProgressTest(unittest.TestCase):
     @staticmethod
     def pose(seq, game_map=2, room=41, flags=0x80000000):
-        return (b"LMP5", seq, game_map, room, *([0] * 9), flags)
+        return (b"LMP6", seq, game_map, room, *([0] * 9), flags)
 
     def test_room_light_waits_for_matching_pose_and_survives_rejoin(self):
         ledger = {}

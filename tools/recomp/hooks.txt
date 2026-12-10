@@ -398,6 +398,7 @@ fn_80156E38 pal
 fn_8015745C pal
 fn_800BADB8 pal
 update__13EnemyStrategyFv pal
+update__22EnemyStrategyDecoratorFv pal
 fn_80189F78 pal
 fn_80164140 pal
 

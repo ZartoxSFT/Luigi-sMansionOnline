@@ -178,7 +178,7 @@
 800C57C4 noOpDelete__13EnemyStrategyFPv -
 800C57C8 __ct__22EnemyStrategyDecoratorFv -
 800C5808 setTsuriStrategy__22EnemyStrategyDecoratorFP13EnemyStrategy -
-800C5828 update__22EnemyStrategyDecoratorFv -
+800C5828 update__22EnemyStrategyDecoratorFv hook
 800C58F0 __ct__14EnemyGeneratorFv -
 800C59B8 __dt__14EnemyGeneratorFv -
 800C5D90 __ct__Q24Koga15EnemyGenManagerFv -
