@@ -958,26 +958,36 @@ constexpr u32 kElementReply = 0x4c4d4532; // LME2
 constexpr u32 kCandleReport = 0x4c4d4631; // LMF1
 constexpr u32 kCandleReply = 0x4c4d4632; // LMF2
 bool replayingVoice = false;
-constexpr u32 kDecorReport = 0x4c4d4431; // LMD1
-constexpr u32 kDecorReply = 0x4c4d4432; // LMD2
+constexpr u32 kDecorReport = 0x4c4d4433; // LMD3
+constexpr u32 kDecorReply = 0x4c4d4434; // LMD4
 constexpr u32 kDecorMap = 2;
 constexpr unsigned kDecorRooms = 128;
 using DecorPacket = std::array<u32, 10>;
 
 using FurnitureLoot = std::array<u32, 2>;
+enum class DecorAction : u32 { Search, BreakVase, ScriptFinish, ScriptReveal };
+using DecorKey = std::pair<u32, DecorAction>;
+constexpr u32 kScriptDropOffset = 0x8030615c;
+constexpr u32 kFurnitureVisible = 1;
+constexpr u32 kIdleFurniture = 0x80027768; // native no-op update
+
 
 struct FurnitureSearch {
     u32 itemRow{}, claim{}, owner{};
     bool played{};
 };
 struct DecorRoom {
-    std::map<u32, FurnitureSearch> furniture;
+    std::map<DecorKey, FurnitureSearch> furniture;
     u32 cursor{};
 };
 
 bool replayingFurniture = false;
 const FurnitureLoot* furnitureRollOverride = nullptr;
-std::map<u32, u32> furnitureActors;
+struct FurniturePlacement {
+    u32 actor{};
+    bool vase{};
+};
+std::map<u32, FurniturePlacement> furnitureActors;
 void clearFurnitureActors() { furnitureActors.clear(); }
 
 u32 furnitureItemFlags(Ctx& c, u32 row) {
@@ -1090,16 +1100,15 @@ public:
 
     bool canShareFurniture(u32 room) const { return room < kDecorRooms && decorEpoch_ != 0; }
 
-    bool furniturePending(u32 room, u32 row) const {
-        const auto& furniture = decorRooms_[room].furniture;
-        return furniture.find(row) != furniture.end();
+    bool furniturePending(u32 room, DecorKey key) const {
+        return decorRooms_[room].furniture.contains(key);
     }
 
-    void claimFurniture(u32 room, u32 row, u32 itemRow) {
+    void claimFurniture(u32 room, DecorKey key, u32 itemRow) {
         static u32 ticket = eliteHash(u32(Clock::now().time_since_epoch().count()) ^
                                        u32(GetCurrentProcessId()));
         do { ++ticket; } while (!ticket);
-        auto& search = decorRooms_[room].furniture[row];
+        auto& search = decorRooms_[room].furniture[key];
         search.claim = ticket;
         search.itemRow = itemRow;
     }
@@ -1108,46 +1117,65 @@ public:
         if (!ver::pal() || room >= kDecorRooms) return;
         auto& furniture = decorRooms_[room].furniture;
         if (furniture.empty()) return;
-        for (auto& [row, search] : furniture) {
+        for (auto& [key, search] : furniture) {
+            const auto [row, action] = key;
             if (!search.owner) continue;
             const auto placement = furnitureActors.find(row);
             if (placement == furnitureActors.end()) continue;
-            const u32 actor = placement->second;
+            const u32 actor = placement->second.actor;
+            if (action == DecorAction::BreakVase && !placement->second.vase) continue;
             const u32 itemFlags = furnitureItemFlags(c, row);
             if (!itemFlags || rd32(itemFlags - 4) != actor || rd8(actor + 0x40) != room) continue;
+            const bool scripted = action == DecorAction::ScriptFinish || action == DecorAction::ScriptReveal;
+            // Both native callbacks use the same event-driven prop. The flag
+            // identifies the variant which has a scripted item reveal.
+            if (scripted && (rd32(actor + 0x30) != 0x80038194 || rd32(actor + 0x94) != 0x37)) continue;
             const u32 flags = rd32(actor + 0x8c);
             if (!search.played) {
                 search.played = true;
                 const bool local = search.owner == search.claim;
-                if (!local) wr32(actor + 0x8c, flags | 1);
+                wr32(actor + 0x8c, local ? flags & ~1u : flags | 1);
                 FurnitureLoot loot{};
                 if (local) {
                     // Resolve the current mansion's item table after any room or map reload.
-                    loot = {gu::call(c, 0x800bd368, {0x80354f00}), search.itemRow};
-                    if (!loot[0]) {
+                    loot = {search.itemRow == u32(-1) ? 0u : gu::call(c, 0x800bd368, {0x80354f00}),
+                            search.itemRow};
+                    if (!loot[0] && search.itemRow != u32(-1)) {
                         search.played = false;
                         continue;
                     }
                     furnitureRollOverride = &loot;
                 }
                 replayingFurniture = true;
-                gu::call(c, GU_SYM("palfn_80032A04"), {actor, 1, 0});
+                gu::call(c, GU_SYM("palfn_80032A04"), {actor, 1, scripted ? kScriptDropOffset : 0u});
                 furnitureRollOverride = nullptr;
                 replayingFurniture = false;
                 const u32 model = rd32(actor + 0x70);
-                if (!local && !rd8(actor + 0x38) && gu::inMem1(model) &&
+                if (!local && action != DecorAction::BreakVase && !rd8(actor + 0x38) && gu::inMem1(model) &&
                     gu::inMem1(rd32(model + 0x70))) {
                     gu::call(c, 0x80027874, {actor, 1}); // native action animation
                 }
-                log("[online] furniture room %u row %u (%s)", room, row, local ? "loot" : "remote");
+                if (action == DecorAction::BreakVase) {
+                    wr32(actor + 0x3c, rd32(actor + 0x3c) & ~kFurnitureVisible);
+                    log("[online] vase broken room %u row %u visible %u (%s)", room, row,
+                        rd32(actor + 0x3c) & kFurnitureVisible, local ? "loot" : "remote");
+                } else {
+                    log("[online] furniture room %u row %u action %u (%s)", room, row,
+                        u32(action), local ? "loot" : "remote");
+                }
+            }
+            if (action == DecorAction::BreakVase) {
+                wr32(actor + 0x30, kIdleFurniture);
+                wr32(actor + 0x3c, rd32(actor + 0x3c) & ~kFurnitureVisible);
             }
             wr32(actor + 0x8c, rd32(actor + 0x8c) | 1);
             wr32(itemFlags, rd32(itemFlags) | 8);
         }
     }
 
-    void sendDecor(u32 room, u32 row, u32 ticket, u32 cursor) {
-        DecorPacket packet{kDecorReport, sequence_, kDecorMap, room, row, ticket, cursor, decorEpoch_};
+    void sendDecor(u32 room, DecorKey key, u32 ticket, u32 cursor) {
+        const auto [row, action] = key;
+        DecorPacket packet{kDecorReport, sequence_, kDecorMap, room, row, ticket, cursor, decorEpoch_, u32(action)};
         for (auto& field : packet) field = htonl(field);
         send(socket_, reinterpret_cast<const char*>(packet.data()), sizeof(packet), 0);
     }
@@ -1155,7 +1183,8 @@ public:
     void receiveDecor(Packet& packet, u32 room) {
         for (size_t i = 0; i < DecorPacket{}.size(); ++i) packet[i] = ntohl(packet[i]);
         if (packet[0] != kDecorReply || packet[2] != kDecorMap || room >= kDecorRooms ||
-            packet[3] != room || sequence_ - packet[1] > 15 || packet[4] >= 65536 || !packet[7])
+            packet[3] != room || sequence_ - packet[1] > 15 || packet[4] >= 65536 || !packet[7] ||
+            packet[8] > u32(DecorAction::ScriptReveal))
             return;
         if (decorEpoch_ && sequence_ - packet[1] > sequence_ - lastDecorSequence_) return;
         if (decorEpoch_ != packet[7]) {
@@ -1165,7 +1194,7 @@ public:
         lastDecorSequence_ = packet[1];
         auto& decor = decorRooms_[room];
         if (packet[5] && packet[6] == decor.cursor) {
-            decor.furniture[packet[4]].owner = packet[5];
+            decor.furniture[{packet[4], DecorAction(packet[8])}].owner = packet[5];
             ++decor.cursor;
         }
     }
@@ -1227,10 +1256,10 @@ public:
             if (relay()) {
                 if (advertise && ver::pal() && map == kDecorMap && room < kDecorRooms) {
                     const auto& decor = decorRooms_[room];
-                    for (const auto& [row, search] : decor.furniture)
+                    for (const auto& [key, search] : decor.furniture)
                         if (search.claim && !search.owner)
-                            sendDecor(room, row, search.claim, decor.cursor);
-                    sendDecor(room, 0, 0, decor.cursor);
+                            sendDecor(room, key, search.claim, decor.cursor);
+                    sendDecor(room, {}, 0, decor.cursor);
                 }
                 if (advertise) for (const auto& hit : sentHits) {
                     if (!hit.ticket || hit.map != map || hit.room != room ||
@@ -1945,7 +1974,15 @@ HLE(palfn_80031670) {
 #ifdef _WIN32
     if (relay() && row < 65536 && gu::inMem1(c.r[3]) &&
         rd32(VA(0x804D80C8)) == kDecorMap)
-        furnitureActors.insert_or_assign(row, c.r[3]);
+        {
+            const u32 actor = c.r[3];
+            // The constructor's map table stores the model name for this placement.
+            static const u32 modelName = hleAlloc(64, 4);
+            gu::call(c, 0x8002f558, {0x803ba76c, row, modelName});
+            const std::string_view model(gstr(modelName));
+            const bool vase = model == "tubo" || model == "tubo30_1";
+            furnitureActors.insert_or_assign(row, FurniturePlacement{actor, vase});
+        }
 #endif
 }
 
@@ -1964,20 +2001,28 @@ HLE(palfn_80032A04) {
 #ifdef _WIN32
     const u32 actor = c.r[3], local = coop::cachedPlayer(0);
     if (relay() && !replayingFurniture && gu::inMem1(actor) && gu::inMem1(local) &&
-        !c.r[5] && (c.r[4] || rd32(actor + 0x84) == 30) &&
+        (c.r[4] || rd32(actor + 0x84) == 30) &&
         rd32(VA(0x804D80C8)) == kDecorMap) {
         const u32 room = rd8(local + 0xb4), row = rd32(actor + 0xbc);
         const auto placement = furnitureActors.find(row);
         if (room == rd8(actor + 0x40) && client().canShareFurniture(room) &&
-            placement != furnitureActors.end() && placement->second == actor &&
+            placement != furnitureActors.end() && placement->second.actor == actor &&
             !(rd32(actor + 0x8c) & 3)) {
+            DecorAction action = placement->second.vase ? DecorAction::BreakVase : DecorAction::Search;
+            if (c.r[5] == kScriptDropOffset) {
+                if (c.lr == 0x8003813c) action = DecorAction::ScriptFinish;
+                else if (c.lr == 0x80037e90) action = DecorAction::ScriptReveal;
+                else action = DecorAction::Search;
+            }
+            const bool scripted = action == DecorAction::ScriptFinish || action == DecorAction::ScriptReveal;
             const u32 itemFlags = furnitureItemFlags(c, row);
-            if (itemFlags && rd32(itemFlags - 4) == actor && rd16(itemFlags + 4) == 0xffff &&
-                !(rd32(itemFlags) & 8)) {
-                if (client().furniturePending(room, row)) return;
-                FurnitureLoot loot;
-                if (rollFurnitureLoot(c, actor, loot)) {
-                    client().claimFurniture(room, row, loot[1]);
+            if ((!c.r[5] || scripted) && itemFlags && rd32(itemFlags - 4) == actor &&
+                (scripted || rd16(itemFlags + 4) == 0xffff) && !(rd32(itemFlags) & 8)) {
+                const DecorKey key{row, action};
+                if (client().furniturePending(room, key)) return;
+                FurnitureLoot loot{};
+                if (rollFurnitureLoot(c, actor, loot) || action != DecorAction::Search) {
+                    client().claimFurniture(room, key, loot[1]);
                     return;
                 }
                 furnitureRollOverride = &loot;

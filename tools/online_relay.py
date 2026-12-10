@@ -90,25 +90,25 @@ def boss_reply(ledger, data, pose):
 
 
 def decor_reply(ledger, data, pose, epoch):
-    magic, seq, game_map, room, row, ticket, cursor, client_epoch, _, _ = DECOR.unpack(data)
-    if (magic != b"LMD1" or seq != pose[1] or game_map != 2 or room >= 128
+    magic, seq, game_map, room, row, ticket, cursor, client_epoch, action, _ = DECOR.unpack(data)
+    if (magic != b"LMD3" or seq != pose[1] or game_map != 2 or room >= 128
             or (game_map, room) != pose[2:4] or pose[13] & 0x80):
         return
     entries = ledger.setdefault(((pose[13] >> 8) & 3, room), {})
     if ticket:
-        if client_epoch != epoch or row >= 65536:
+        if client_epoch != epoch or row >= 65536 or action > 3:
             return
-        entries.setdefault(row, ticket)
+        entries.setdefault((row, action), ticket)
         return
-    if row:
+    if row or action:
         return
     if client_epoch != epoch or cursor > len(entries):
-        return DECOR.pack(b"LMD2", seq, game_map, room, 0, 0, 0, epoch, 0, 0)
+        return DECOR.pack(b"LMD4", seq, game_map, room, 0, 0, 0, epoch, 0, 0)
     # Insertion order is the replay cursor. Retrying a claim never advances it.
     if cursor == len(entries):
-        return DECOR.pack(b"LMD2", seq, game_map, room, 0, 0, cursor, epoch, 0, 0)
-    placement, owner = list(entries.items())[cursor]
-    return DECOR.pack(b"LMD2", seq, game_map, room, placement, owner, cursor, epoch, 0, 0)
+        return DECOR.pack(b"LMD4", seq, game_map, room, 0, 0, cursor, epoch, 0, 0)
+    (placement, kind), owner = list(entries.items())[cursor]
+    return DECOR.pack(b"LMD4", seq, game_map, room, placement, owner, cursor, epoch, kind, 0)
 
 
 def action_reply(data, sender, peer):

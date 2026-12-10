@@ -18,7 +18,7 @@ class FurnitureSearchTest(unittest.TestCase):
         def request(room, row=0, ticket=0, cursor=0, request_epoch=epoch, *,
                     pose_room=None, settings=0):
             pose = (b"LMP7", 9, 2, room if pose_room is None else pose_room, *([0] * 9), settings)
-            data = DECOR.pack(b"LMD1", 9, 2, room, row, ticket, cursor, request_epoch, 0, 0)
+            data = DECOR.pack(b"LMD3", 9, 2, room, row, ticket, cursor, request_epoch, 0, 0)
             response = decor_reply(ledger, data, pose, epoch)
             return DECOR.unpack(response)[4:8] if response else None
 
@@ -37,6 +37,28 @@ class FurnitureSearchTest(unittest.TestCase):
         self.assertEqual(request(3, cursor=2), (0, 0, 2, epoch))
         self.assertEqual(request(4), (0, 0, 0, epoch))
         self.assertEqual(request(3, settings=0x100), (0, 0, 0, epoch))
+
+
+    def test_vase_and_script_actions_replay_with_one_owner_per_action(self):
+        ledger = {}
+        pose = (b"LMP7", 9, 2, 6, *([0] * 10))
+
+        def report(row, ticket, action, cursor=0):
+            return decor_reply(
+                ledger, DECOR.pack(b"LMD3", 9, 2, 6, row, ticket, cursor, 5, action, 0), pose, 5,
+            )
+
+        report(94, 101, 1)
+        report(94, 102, 1)
+        report(94, 103, 1)
+        report(96, 201, 2)
+        report(96, 202, 2)
+        report(96, 301, 3)
+        report(97, 401, 4)
+        self.assertEqual(DECOR.unpack(report(0, 0, 0))[4:9], (94, 101, 0, 5, 1))
+        self.assertEqual(DECOR.unpack(report(0, 0, 0, 1))[4:9], (96, 201, 1, 5, 2))
+        self.assertEqual(DECOR.unpack(report(0, 0, 0, 2))[4:9], (96, 301, 2, 5, 3))
+        self.assertEqual(DECOR.unpack(report(0, 0, 0, 3))[4:9], (0, 0, 3, 5, 0))
 
 
 class CaptureRewardTest(unittest.TestCase):
