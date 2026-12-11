@@ -19,7 +19,9 @@
 
 ## Prototype en ligne
 
-Sous Windows, ouvrez **Lancer-Jeu.bat** depuis l’Explorateur et choisissez le mode.
+Sous Windows, ouvrez **Lancer-Jeu.bat** depuis l’Explorateur. Le lanceur permet d’héberger, de rejoindre avec l’IPv4 de l’hôte et de jouer en solo. Le multiplicateur se trouve sous **Options de partie**.
+
+Pour accéder au menu console et aux modes de test, lancez `Lancer-Jeu.bat -Mode Menu`.
 
 | Mode | Utilisation |
 | --- | --- |

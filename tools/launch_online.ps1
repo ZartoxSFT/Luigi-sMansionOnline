@@ -7,7 +7,8 @@ param(
     [ValidatePattern('^[A-Za-z0-9_-]{1,32}$')]
     [string]$Session,
     [ValidateRange(1, 4)]
-    [int]$GhostCount = 1
+    [int]$GhostCount = 1,
+    [string]$StatusPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,7 +71,10 @@ if ($Mode -in 'Host', 'Server') {
 }
 
 if ($Mode -ne 'Server') {
-    $gamePath = Join-Path $root 'build\windows-clang\LuigisMansionRecomp.exe'
+    $gamePath = Join-Path $root 'LuigisMansionRecomp.exe'
+    if (!(Test-Path -LiteralPath $gamePath -PathType Leaf)) {
+        $gamePath = Join-Path $root 'build\windows-clang\LuigisMansionRecomp.exe'
+    }
     if (!(Test-Path -LiteralPath $gamePath -PathType Leaf)) {
         throw "Jeu compile introuvable. Chemin attendu : $gamePath"
     }
@@ -169,6 +173,9 @@ try {
     }
 
     $gameProcess = [Diagnostics.Process]::Start($gameStart)
+    if ($StatusPath -and [IO.File]::Exists($StatusPath)) {
+        [IO.File]::WriteAllText($StatusPath, 'started')
+    }
     while (!$gameProcess.WaitForExit(250)) {
         while ($nextLine -and $nextLine.IsCompleted) {
             $line = $nextLine.GetAwaiter().GetResult()

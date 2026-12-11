@@ -239,6 +239,9 @@ install(FILES data/pipelines.bin DESTINATION .)
 install(FILES packaging/LLVM-LICENSE.TXT DESTINATION llvm)
 if (WIN32)
     install(FILES packaging/windows/README.txt DESTINATION .)
+    install(FILES Lancer-Jeu.bat Lancer-Serveur.bat DESTINATION .)
+    install(FILES tools/online_launcher.xaml tools/online_launcher.ps1 tools/launch_online.ps1
+                  tools/online_relay.py tools/online_fake_server.py DESTINATION tools)
     install(CODE "
         file(GLOB _dlls \"$<TARGET_FILE_DIR:LuigisMansionRecomp>/*.dll\")
         file(INSTALL \${_dlls} DESTINATION \"\${CMAKE_INSTALL_PREFIX}\")")
