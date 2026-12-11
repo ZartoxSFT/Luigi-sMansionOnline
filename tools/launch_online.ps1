@@ -8,7 +8,11 @@ param(
     [string]$Session,
     [ValidateRange(1, 4)]
     [int]$GhostCount = 1,
-    [string]$StatusPath
+    [string]$StatusPath,
+    [ValidatePattern('^(original|[0-9A-Fa-f]{6})$')]
+    [string]$OutfitColor,
+    [ValidateRange(1, 5)]
+    [int]$GameLanguage
 )
 
 $ErrorActionPreference = 'Stop'
@@ -137,6 +141,11 @@ try {
     foreach ($key in 'LM_ONLINE_SERVER', 'LM_ONLINE_FAKE', 'LM_ONLINE_NAME', 'LM_SMALL_GHOST_COUNT', 'LM_SOLO_ELITE_TEST') {
         $gameEnv.Remove($key)
     }
+    if ($OutfitColor) {
+        $gameEnv['LM_HAT_COLOR'] = $OutfitColor
+        $gameEnv['LM_SHIRT_COLOR'] = $OutfitColor
+    }
+    if ($GameLanguage) { $gameEnv['LM_PAL_LANGUAGE'] = [string]$GameLanguage }
     if ($Mode -in 'Host', 'Join') {
         $gameEnv['LM_ONLINE_SERVER'] = if ($Mode -eq 'Host') { '127.0.0.1' } else { $Server }
         $gameEnv['LM_ONLINE_NAME'] = $PlayerName

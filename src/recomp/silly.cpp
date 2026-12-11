@@ -47,6 +47,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -114,8 +115,11 @@ void applyEnvOnce() {
         }
         const char* names[port::kSillyPieceCount] = {"LM_HAT_COLOR", "LM_SHIRT_COLOR", "LM_OVERALLS_COLOR",
                                                      "LM_SHOES_COLOR", "LM_POLTERGUST_COLOR"};
-        for (int i = 0; i < port::kSillyPieceCount; i++)
-            if (envColor(names[i], s.colorRgb[i])) s.colorOn[i] = true;
+        for (int i = 0; i < port::kSillyPieceCount; i++) {
+            const char* value = std::getenv(names[i]);
+            if (value && std::string_view(value) == "original") s.colorOn[i] = false;
+            else if (envColor(names[i], s.colorRgb[i])) s.colorOn[i] = true;
+        }
     });
 }
 

@@ -437,7 +437,7 @@ bool setSetting(const std::string& section, const std::string& key, const std::s
     return known;
 }
 
-void loadSettings() {
+static void loadSettingsFromDisk() {
     for (auto& ext : extensions()) ext.reset();
     // A settings.ini that is not text (NUL bytes: a write cut off by a crash or power loss on a
     // file system that leaves zero-filled blocks) is put aside as settings.ini.corrupt and the
@@ -496,6 +496,14 @@ void resetSettingsToDefaults() {
     for (auto& ext : extensions()) ext.reset();
     sanitize();
     saveSettings();
+}
+
+void loadSettings() {
+    loadSettingsFromDisk();
+    const char* language = std::getenv("LM_PAL_LANGUAGE");
+    if (language && language[0] >= '1' && language[0] <= '5' && !language[1]) {
+        sSettings.enhancements.palLanguage = language[0] - '0';
+    }
 }
 
 void saveSettings() {

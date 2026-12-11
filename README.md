@@ -19,7 +19,7 @@
 
 ## Prototype en ligne
 
-Sous Windows, ouvrez **Lancer-Jeu.bat** depuis l’Explorateur. Le lanceur permet d’héberger, de rejoindre avec l’IPv4 de l’hôte et de jouer en solo. Le multiplicateur se trouve sous **Options de partie**.
+Sous Windows, ouvrez **Lancer-Jeu.bat** depuis l’Explorateur. Le lanceur permet d’héberger, de rejoindre avec l’IPv4 de l’hôte et de jouer en solo. Le multiplicateur se trouve sous **Options de partie**. Dans **Personnage**, choisissez la couleur de la casquette et du haut, avec un aperçu et la possibilité de saisir une teinte hexadécimale. Dans **Réglages**, choisissez la langue du lanceur (français ou anglais) et celle des nouvelles sauvegardes PAL. La langue d’une sauvegarde existante se règle dans les options du jeu.
 
 Pour accéder au menu console et aux modes de test, lancez `Lancer-Jeu.bat -Mode Menu`.
 
