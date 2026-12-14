@@ -55,11 +55,40 @@ if ($Mode -in 'Host', 'Join') {
     if ($PlayerName -notmatch '^[ -~]{1,16}$' -or !$PlayerName.Trim()) {
         throw 'Le pseudo doit contenir 1 a 16 caracteres ASCII imprimables.'
     }
-    if ($interactive -and !$PSBoundParameters.ContainsKey('GhostCount')) {
-        $choice = Read-Host 'Multiplicateur de petits fantomes, identique sur les deux PC [1]'
+    if ($Mode -eq 'Host' -and $interactive -and !$PSBoundParameters.ContainsKey('GhostCount')) {
+        $choice = Read-Host 'Multiplicateur de petits fantomes [1]'
         if ($choice -and $choice -notmatch '^[1-4]$') { throw 'Choisis 1, 2, 3 ou 4.' }
         if ($choice) { $GhostCount = [int]$choice }
     }
+}
+
+if ($Mode -eq 'Join') {
+    # Query before the game starts, so the first mansion layout uses the host's count.
+    $client = [Net.Sockets.UdpClient]::new()
+    try {
+        $client.Connect($address, 27621)
+        $client.Client.ReceiveTimeout = 700
+        $nonce = [guid]::NewGuid().ToByteArray()
+        [byte[]]$question = [Text.Encoding]::ASCII.GetBytes('LMQ1') + $nonce[0..7]
+        $configured = $false
+        for ($attempt = 0; $attempt -lt 6 -and !$configured; $attempt++) {
+            try {
+                [void]$client.Send($question, $question.Length)
+                $sender = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+                $reply = $client.Receive([ref]$sender)
+                if ($reply.Length -eq 13 -and [Text.Encoding]::ASCII.GetString($reply, 0, 4) -eq 'LMC1' -and
+                    [BitConverter]::ToUInt64($reply, 4) -eq [BitConverter]::ToUInt64($question, 4) -and
+                    $reply[12] -in 1, 2, 3, 4) {
+                    $GhostCount = [int]$reply[12]
+                    $configured = $true
+                }
+            } catch [Net.Sockets.SocketException] {
+                Start-Sleep -Milliseconds 150
+            }
+        }
+        if (!$configured) { throw 'Relais injoignable ou ancien. Verifie que ton hote a lance la meme version du mod.' }
+    } finally { $client.Dispose() }
+    Write-Host "Multiplicateur choisi par l'hote : x$GhostCount"
 }
 
 if ($Mode -in 'Host', 'Server') {
@@ -99,12 +128,13 @@ if ($Mode -in 'Host', 'Bot', 'Ghost', 'Server') {
     $serverPath = Join-Path $PSScriptRoot $serverScript
     $serverArgs = '-u "' + $serverPath + '"'
     if ($Mode -eq 'Ghost') { $serverArgs += ' --ghost' }
+    if ($Mode -eq 'Host') { $serverArgs += " --ghost-count $GhostCount" }
     if ($checkpoint) { $serverArgs += ' --checkpoint "' + $checkpoint + '"' }
 }
 
 if ($Mode -eq 'Server') {
     Write-Host 'Relais LAN sur le port UDP 27621. Ctrl+C pour arreter.'
-    $relayArgs = @('-u', $serverPath)
+    $relayArgs = @('-u', $serverPath, '--ghost-count', $GhostCount)
     if ($checkpoint) { $relayArgs += @('--checkpoint', $checkpoint) }
     & $pythonPath @relayArgs
     exit $LASTEXITCODE

@@ -26,7 +26,7 @@ $copy = @{
         Tagline = 'Two-player co-op · Windows · PAL'; PlayTab = '_Play'; CharacterTab = '_Character'; SettingsTab = '_Settings'
         PlayTitle = 'Play online'; HostMode = 'Host'; JoinMode = 'Join'; NickLabel = '_Nickname'
         SessionLabel = '_Session name (optional)'; AddressLabel = '_Host IPv4 address'; Options = 'Session options'
-        GhostLabel = '_Small ghosts'; Solo = 'Play solo'; GhostHelp = 'Use the same value on both PCs.'
+        GhostLabel = '_Small ghosts'; Solo = 'Play solo'; GhostHelp = 'This multiplier applies to everyone in the session.'
         SessionHelp = 'Leave blank for a temporary session.'; AddressHelp = 'Use 127.0.0.1 to test on this PC.'
         CharacterTitle = 'Customize Luigi'; OutfitTitle = 'Cap and shirt'; OutfitHelp = 'Your partner sees the selected color too.'
         ColorLabel = '_Color'; ColorGame = 'Use game setting'; ColorOriginal = 'Original green'; ColorMint = 'Mint'; ColorLavender = 'Lavender'
@@ -132,6 +132,7 @@ function Set-Status([string]$Message, [bool]$Problem = $false) {
 
 function Show-Mode {
     $join = $ui.JoinMode.IsChecked
+    $ui.Options.Visibility = if ($join) { 'Collapsed' } else { 'Visible' }
     $ui.HostFields.Visibility = if ($join) { 'Collapsed' } else { 'Visible' }
     $ui.JoinFields.Visibility = if ($join) { 'Visible' } else { 'Collapsed' }
     $ui.Play.Content = if ($join) { $messages[(Get-Language)].join } else { $messages[(Get-Language)].host }

@@ -96,7 +96,7 @@ def decor_reply(ledger, data, pose, epoch):
         return
     entries = ledger.setdefault(((pose[13] >> 8) & 3, room), {})
     if ticket:
-        if client_epoch != epoch or row >= 65536 or action > 3:
+        if client_epoch != epoch or ticket == 0xffffffff or row >= 65536 or action > 3:
             return
         entries.setdefault((row, action), ticket)
         return
@@ -234,17 +234,25 @@ def restored_captures(checkpoint):
     return captures
 
 
-def serve(server, checkpoint):
+def restored_decor(checkpoint):
+    return {key: {(row, kind): 0xffffffff for row, kind in entries}
+            for key, entries in checkpoint.restore("decor").items()}
+
+
+def serve(server, checkpoint, ghost_count=1):
     peers = {}
     ledger = restored_captures(checkpoint)
     rooms = checkpoint.restore("room")
     keys = checkpoint.restore("keys")
     bosses = checkpoint.restore("boss")
-    decor = {}
+    decor = restored_decor(checkpoint)
     decor_epoch = time.monotonic_ns() & 0xffffffff or 1
     mismatch_reported = False
     while True:
         data, address = server.recvfrom(65535)
+        if len(data) == 12 and data[:4] == b"LMQ1":
+            server.sendto(b"LMC1" + data[4:] + bytes([ghost_count]), address)
+            continue
         now = time.monotonic()
         had_peers = bool(peers)
         for peer, (arrival, _) in list(peers.items()):
@@ -254,7 +262,7 @@ def serve(server, checkpoint):
         if len(peers) < 2:
             mismatch_reported = False
         if had_peers and not peers:
-            decor.clear()
+            decor = restored_decor(checkpoint)
             decor_epoch = (decor_epoch + 1) & 0xffffffff or 1
             if checkpoint.db is None:
                 ledger.clear()
@@ -268,7 +276,12 @@ def serve(server, checkpoint):
                 ledger.update(restored_captures(checkpoint))
         if len(data) == DECOR.size:
             if address in peers:
-                response = decor_reply(decor, data, peers[address][1], decor_epoch)
+                pose = peers[address][1]
+                response = decor_reply(decor, data, pose, decor_epoch)
+                if response is None and DECOR.unpack(data)[5]:
+                    key = (pose[13] >> 8) & 3, pose[3]
+                    if key in decor:
+                        checkpoint.write("decor", key, [list(entry) for entry in decor[key]])
                 if response:
                     server.sendto(response, address)
             continue
@@ -344,6 +357,7 @@ def serve(server, checkpoint):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--ghost-count", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--checkpoint", type=Path, help="SQLite file for shared mansion progress")
     args = parser.parse_args()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
@@ -353,7 +367,7 @@ if __name__ == "__main__":
         checkpoint = Checkpoint(args.checkpoint)
         print(f"Luigi relay listening on {args.bind}:27621", flush=True)
         try:
-            serve(server, checkpoint)
+            serve(server, checkpoint, args.ghost_count)
         except KeyboardInterrupt:
             pass
         finally:

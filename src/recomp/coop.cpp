@@ -82,11 +82,15 @@ void onMapSetup(Ctx& c) {
         const char* v = std::getenv("LM_COOP_PATCHES");
         return v && *v ? u32(std::strtoul(v, nullptr, 16)) : 0xFFu;
     }();
-    // Patch 43 (the event-bit test always true) is the code's blanket cheat: it also gives player 1
-    // the Poltergust, the Game Boy Horror and every element medal from the start. With the co-op
-    // improvements player 2 gets player 1's bits instead (coop_fixes.cpp), so it stays off.
-    for (u32 i = 0; i < kPatchCount; i++)
-        setPatch(kPatchFirst + i, on && (sMask >> i & 1) && !((sFixes || online::enabled()) && kPatchFirst + i == 43));
+    const bool onlinePlay = online::enabled();
+    for (u32 i = 0; i < kPatchCount; i++) {
+        const u32 patch = kPatchFirst + i;
+        // Online uses retail locks and shares real keys through the relay.
+        const bool doorBypass = patch == 41 || patch == 42 || patch == 47;
+        const bool weaponBypass = patch == 43;
+        const bool keepRetail = (onlinePlay && doorBypass) || ((sFixes || onlinePlay) && weaponBypass);
+        setPatch(patch, on && (sMask >> i & 1) && !keepRetail);
+    }
     onMapSetupFixes(c);
 }
 

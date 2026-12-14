@@ -196,7 +196,7 @@
                                 <ComboBoxItem Content="×3"/>
                                 <ComboBoxItem Content="×4"/>
                             </ComboBox>
-                            <TextBlock x:Name="GhostHelp" Text="Choisissez la même valeur sur les deux PC." Foreground="#C5C1CF" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                            <TextBlock x:Name="GhostHelp" Text="Ce multiplicateur s’applique aux deux joueurs." Foreground="#C5C1CF" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"/>
                         </StackPanel>
                     </Expander>
                 </StackPanel>

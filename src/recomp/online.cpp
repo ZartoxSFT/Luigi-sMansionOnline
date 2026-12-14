@@ -929,6 +929,9 @@ constexpr u32 kMagic = 0x4c4d5032; // LMP2, followed by sequence, map, room, XYZ
 constexpr u32 kStop = 0x10, kNoCollision = 0x80, kNoShadow = 0x800, kHide = 0x4000;
 constexpr unsigned short kPort = 27621;
 constexpr u32 kPeerInCutscene = 0x80;
+constexpr u32 kEquipmentBits = 0x0e;
+constexpr u32 kGameBoyHorror = 0x08;
+constexpr u32 kPeerGameBoyHorror = 0x01; // Wire bit 3 is already used by the element spray.
 constexpr u32 kLuigiElement = 0x1184;
 constexpr u32 kLuigiElementAmount = 0x1188;
 constexpr u32 kElementShift = 4;
@@ -1107,7 +1110,7 @@ public:
     void claimFurniture(u32 room, DecorKey key, u32 itemRow) {
         static u32 ticket = eliteHash(u32(Clock::now().time_since_epoch().count()) ^
                                        u32(GetCurrentProcessId()));
-        do { ++ticket; } while (!ticket);
+        do { ++ticket; } while (!ticket || ticket == 0xffffffff);
         auto& search = decorRooms_[room].furniture[key];
         search.claim = ticket;
         search.itemRow = itemRow;
@@ -1223,14 +1226,16 @@ public:
                 packet[15] = (u32(u8(localPad.substickX)) << 24) | (u32(u8(localPad.substickY)) << 16) |
                              (u32(localPad.triggerLeft) << 8) | localPad.triggerRight;
                 // Include the placement settings so mismatched rooms cannot share row IDs.
-                packet[16] = (rd16(local + 0x792) & 0x06) | (u32(smallGhostCount() - 1) << 8);
+                const u32 equipment = rd16(local + 0x792);
+                packet[16] = (equipment & (kEquipmentBits & ~kGameBoyHorror)) | (u32(smallGhostCount() - 1) << 8);
+                if (equipment & kGameBoyHorror) packet[16] |= kPeerGameBoyHorror;
                 const u32 element = rd32(local + kLuigiElement);
                 if (element >= 1 && element <= 4) packet[16] |= element << kElementShift;
                 const u32 mode = rd32(local + 0x1180);
                 if (mode >= 2 && mode <= 4) packet[16] |= kSprayingElement;
                 if (!advertise) packet[16] |= kPeerInCutscene;
                 packet[16] |= kReviveSupported | kSuctionKnown;
-                if (gu::inMem1(rd32(local + 0x80C + 0xA8))) packet[16] |= kSuctionActive;
+                if (mode == 1 || gu::inMem1(rd32(local + 0x80C + 0xA8))) packet[16] |= kSuctionActive;
                 bool aimValid = false;
                 if (ver::pal() && (packet[16] & (kSuctionActive | kSprayingElement)))
                     packet[14] |= u32(encodeAim(local, aimValid)) << 16;
@@ -1557,10 +1562,11 @@ public:
                 remotePad.button |= PAD_TRIGGER_L;
                 remotePad.triggerLeft = std::max<u8>(remotePad.triggerLeft, 180);
             }
-            if ((latest_[16] & (kSuctionKnown | kSuctionActive)) == kSuctionKnown) {
-                remotePad.button &= ~PAD_TRIGGER_R;
-                remotePad.triggerRight = 0;
+            if (latest_[16] & kSuctionActive) {
+                remotePad.button |= PAD_TRIGGER_R;
+                remotePad.triggerRight = std::max<u8>(remotePad.triggerRight, 180);
             }
+            if (!advertise || m.peerCutscene || m.down) remotePad = {};
             std::lock_guard lock(markerMutex);
             m.onGuide = marker.onGuide;
             m.guideHeadDrawn = marker.guideHeadDrawn;
@@ -1570,8 +1576,10 @@ public:
             marker = m;
         }
         return now - lastReceive_ < std::chrono::milliseconds(500) &&
-               !(latest_[16] & kPeerInCutscene) && latest_[2] == map && latest_[3] == rd8(local + 0xB4);
+               latest_[2] == map && latest_[3] == rd8(local + 0xB4);
     }
+
+    bool peerInCutscene() const { return (latest_[16] & kPeerInCutscene) != 0; }
 
     bool interceptLethal(u32 map, u32 local, bool advertise) {
         const auto now = Clock::now();
@@ -1696,7 +1704,7 @@ public:
     }
 
     void applyAim(u32 actor) const {
-        if (!(latest_[16] & kNozzleAim) || latest_[2] != rd32(VA(0x804D80C8)) ||
+        if (peerInCutscene() || !(latest_[16] & kNozzleAim) || latest_[2] != rd32(VA(0x804D80C8)) ||
             latest_[3] != rd8(actor + 0xb4) || Clock::now() - lastReceive_ >= std::chrono::milliseconds(500)) return;
         u32 packed = 0;
         u32 bit = 1;
@@ -1798,7 +1806,9 @@ public:
 
     void applyPose(u32 local, u32 puppet) const {
         if (relay()) {
-            wr16(puppet + 0x792, (rd16(puppet + 0x792) & ~0x06u) | (latest_[16] & 0x06u));
+            u32 equipment = latest_[16] & (kEquipmentBits & ~kGameBoyHorror);
+            if (latest_[16] & kPeerGameBoyHorror) equipment |= kGameBoyHorror;
+            wr16(puppet + 0x792, (rd16(puppet + 0x792) & ~kEquipmentBits) | equipment);
             const u32 element = (latest_[16] >> kElementShift) & 7;
             if (element >= 1 && element <= 4) {
                 wr32(puppet + kLuigiElement, element);
@@ -2152,8 +2162,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
     if (relay()) client().updateRevive(c, map, local, visible && puppet);
     if (!puppet) { livePeer = false; return; }
     static bool wasVisible = false;
-    // A cutscene pauses puppet display and combat input, while the relay
-    // connection and the peer's current room stay live.
+    // Keep the partner in the scene while scripted cameras own Luigi's controls.
     const bool received = local && (visible || relay()) && client().update(map, local, visible);
     if (visible && relay()) {
         const u32 room = rd8(local + 0xB4);
@@ -2166,7 +2175,7 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         if (map == 2) client().applyKeys(c, local);
         client().applyBossProgress(map);
     }
-    const bool show = visible && received;
+    const bool show = received && (visible || relay());
     if (show != wasVisible) {
         log("[online] puppet %s", show ? "visible" : "hidden");
         wasVisible = show;
@@ -2174,9 +2183,9 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
     livePeer = show && relay();
     if (show) {
         client().applyPose(local, puppet);
-        if (livePeer) client().applyAim(puppet);
+        if (livePeer && visible && !client().peerInCutscene()) client().applyAim(puppet);
     }
-    if (relay() && local && visible) updateGhostTargets(local, puppet, livePeer);
+    if (relay() && local && visible) updateGhostTargets(local, puppet, livePeer && !client().peerInCutscene());
     if (relay()) client().playVoice(c, puppet, livePeer);
     const u32 flags = rd32(puppet + 0x40) | kStop | kNoCollision | kNoShadow;
     wr32(puppet + 0x40, livePeer ? flags & ~(kHide | kStop) : show ? flags & ~kHide : flags | kHide);
