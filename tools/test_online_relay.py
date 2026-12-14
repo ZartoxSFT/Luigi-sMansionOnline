@@ -5,8 +5,8 @@ import unittest
 
 from online_relay import (
     BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE, GHOST_ROOM_QUERY,
-    KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
-    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, pause_fights, restored_captures, room_ghosts, room_reply, treasure_reply,
+    KEYS, MAJOR, MOTION, ORIENTED_MOTION, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
+    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, motion_replies, pause_fights, restored_captures, room_ghosts, room_reply, treasure_reply,
 )
 
 
@@ -182,6 +182,28 @@ class CombatReplicationTest(unittest.TestCase):
         self.assertEqual([(state[5], state[6], state[7], state[8]) for state in states],
                          [(0x4000, 13, BODY | SUCTION, 420), (0x4001, 0, CAPTURED, 750)])
         self.assertEqual(self.send(self.a, 2, 12, BODY | SUCTION, 421, row=0x4000)[7] & OWNER, OWNER)
+
+    def test_only_ghost_owner_can_send_actor_angles_and_motion(self):
+        self.send(self.a, 1, 13, BODY, 420, row=0x4000)
+        identity = (11 << 16) | 0x4000
+        now = time.monotonic()
+        rotation = (0x1234, 0xabcd, 0xfffe)
+        report = ORIENTED_MOTION.pack(b"LMA3", 1, 2, 42, identity, 4, 12.5, *rotation)
+        self.assertEqual(list(motion_replies(self.ledger, self.a, report, self.peers, now)),
+                         [(ORIENTED_MOTION.pack(b"LMA4", 1, 2, 42, identity, 4, 12.5, *rotation), self.b)])
+        self.assertEqual(list(motion_replies(self.ledger, self.b, report, self.peers, now)), [])
+
+        no_key = ORIENTED_MOTION.pack(b"LMA3", 1, 2, 42, identity, 0xffffffff, 0, *rotation)
+        self.assertEqual(len(list(motion_replies(self.ledger, self.a, no_key, self.peers, now))), 1)
+        invalid = ORIENTED_MOTION.pack(b"LMA3", 1, 2, 42, identity, 4, 12.5, 0, 0x10000, 0)
+        self.assertEqual(list(motion_replies(self.ledger, self.a, invalid, self.peers, now)), [])
+
+        legacy = MOTION.pack(b"LMA1", 1, 2, 42, identity, 4, 12.5)
+        self.assertEqual(list(motion_replies(self.ledger, self.a, legacy, self.peers, now)),
+                         [(MOTION.pack(b"LMA2", 1, 2, 42, identity, 4, 12.5), self.b)])
+        arrival, pose = self.peers[self.b]
+        self.peers[self.b] = arrival, (*pose[:3], 41, *pose[4:])
+        self.assertEqual(list(motion_replies(self.ledger, self.a, report, self.peers, now)), [])
 
     def test_major_hp_is_shared_only_in_matching_phase(self):
         phase_one, phase_two = 1 << 16, 2 << 16

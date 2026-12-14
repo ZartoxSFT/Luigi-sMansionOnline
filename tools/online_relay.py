@@ -20,6 +20,7 @@ ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
 MOTION = struct.Struct("!4sIIIIIf")
+ORIENTED_MOTION = struct.Struct("!4sIIIIIf3I")
 TREASURE = struct.Struct("!4sIII12I")
 VOICE = struct.Struct("!4sIIIII")
 ELEMENT = struct.Struct("!4sIIIIIII")
@@ -270,6 +271,27 @@ def ghost_reply(ledger, address, data, peers):
     return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
 
 
+def motion_replies(ledger, address, data, peers, now):
+    oriented = data[:4] == b"LMA3"
+    layout = ORIENTED_MOTION if oriented else MOTION
+    magic, seq, game_map, room, identity, motion, frame, *rotation = layout.unpack(data)
+    pose = peers[address][1]
+    if (magic not in (b"LMA1", b"LMA3") or (seq, game_map, room) != pose[1:4] or
+            not (motion < 160 or oriented and motion == 0xffffffff) or not 0 <= frame <= 2048 or
+            any(angle > 0xffff for angle in rotation)):
+        return
+    if identity:
+        key = ((pose[13] >> 8) & 3, game_map, room, identity >> 16, identity & 0xffff)
+        ghost = ledger.get(key)
+        if ghost is None or ghost.owner != address or ghost.captured:
+            return
+    reply_magic = b"LMA4" if oriented else b"LMA2"
+    for other, (arrival, remote) in peers.items():
+        if (other != address and now - arrival < 0.5 and remote[2:4] == pose[2:4] and
+                not (remote[13] ^ pose[13]) & 0x300):
+            yield layout.pack(reply_magic, remote[1], game_map, room, identity, motion, frame, *rotation), other
+
+
 def room_ghosts(ledger, address, data, peers):
     _, seq, game_map, room, offset, *_ = GHOST.unpack(data)
     if game_map != 2 or offset > 64:
@@ -402,6 +424,12 @@ def serve(server, checkpoint, ghost_count=1):
                 rooms.clear()
                 keys.clear()
                 bosses.clear()
+        if (len(data) == MOTION.size and data[:4] == b"LMA1" or
+                len(data) == ORIENTED_MOTION.size and data[:4] == b"LMA3"):
+            if address in peers:
+                for response, other in motion_replies(ledger, address, data, peers, now):
+                    server.sendto(response, other)
+            continue
         if len(data) == DECOR.size:
             if address in peers:
                 pose = peers[address][1]
@@ -419,24 +447,6 @@ def serve(server, checkpoint, ghost_count=1):
                                           peers, treasure_epoch, now)
                 if response:
                     server.sendto(response, address)
-            continue
-        if len(data) == MOTION.size:
-            if address not in peers:
-                continue
-            magic, seq, game_map, room, identity, motion, frame = MOTION.unpack(data)
-            pose = peers[address][1]
-            if (magic != b"LMA1" or (seq, game_map, room) != pose[1:4] or
-                    motion >= 160 or not 0 <= frame <= 2048):
-                continue
-            if identity:
-                key = ((pose[13] >> 8) & 3, game_map, room, identity >> 16, identity & 0xffff)
-                ghost = ledger.get(key)
-                if ghost is None or ghost.owner != address or ghost.captured:
-                    continue
-            for other, (arrival, remote) in peers.items():
-                if (other != address and now - arrival < 0.5 and remote[2:4] == pose[2:4] and
-                        not (remote[13] ^ pose[13]) & 0x300):
-                    server.sendto(MOTION.pack(b"LMA2", remote[1], game_map, room, identity, motion, frame), other)
             continue
         if len(data) in (VOICE.size, ELEMENT.size, CANDLE.size):
             if address in peers:

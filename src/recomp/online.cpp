@@ -76,7 +76,7 @@ struct SharedGhost {
     unsigned aiTicks{};
     bool eliteChecked{}, localTest{}, generated{}, major{}, fixedIdentity{};
     bool captured{}, acknowledged{}, pendingFinish{}, tracedPull{}, published{};
-    bool rewardRequested{}, rewardGranted{}, rewardDelivered{}, tracedVisible{}, tracedSync{};
+    bool rewardRequested{}, rewardGranted{}, rewardDelivered{}, tracedVisible{}, tracedSync{}, tracedRotation{};
     std::chrono::steady_clock::time_point lastSuction{}, lastBeam{}, remoteStateTime{}, lastCombatReply{};
     u32 remoteCombat{};
     u16 bossPreviousPhase = 31, bossHeldPhase = 0xffff;
@@ -104,11 +104,15 @@ struct ScriptedGhostSnapshot {
 std::map<std::tuple<u32, u32, u32>, ScriptedGhostSnapshot> scriptedSnapshots;
 std::map<u32, u32> encounterActors; // native thought -> actor, before the script activates it
 
+constexpr std::array<u32, 3> kActorRotationFields{0x84, 0x88, 0x8c};
+constexpr u32 kNoMotion = 0xffffffff;
 using MotionKey = std::pair<u32, u32>; // character type and motion slot
 std::set<MotionKey> knownMotions;
 struct RemoteMotion {
     u32 map{}, room{}, slot{}, frame{}, sequence{};
     std::chrono::steady_clock::time_point time{};
+    std::array<u16, 3> rotation{};
+    bool hasRotation{};
 };
 std::map<u32, RemoteMotion> remoteMotions; // zero is the other Luigi
 u32 completingRemoteThought = 0;
@@ -1378,10 +1382,29 @@ public:
     void sendMotion(u32 map, u32 room, u32 identity, u32 actor) {
         const u32 slot = rd32(actor + 0xc8), frame = rd32(actor + 0xd0);
         const float time = std::bit_cast<float>(frame);
-        if (slot >= 160 || !(time >= 0.0f && time <= 2048.0f)) return;
-        std::array<u32, 7> motion{0x4c4d4131, sequence_, map, room, identity, slot, frame};
+        const bool validMotion = slot < 160 && time >= 0.0f && time <= 2048.0f;
+        std::array<u32, 10> motion{0x4c4d4133, sequence_, map, room, identity,
+                                  validMotion ? slot : kNoMotion, validMotion ? frame : 0u};
+        for (size_t axis = 0; axis < kActorRotationFields.size(); ++axis)
+            motion[7 + axis] = rd16(actor + kActorRotationFields[axis]);
         for (auto& word : motion) word = htonl(word);
         send(socket_, reinterpret_cast<const char*>(motion.data()), sizeof(motion), 0);
+    }
+
+    void receiveMotion(Packet& packet, u32 map, u32 room, Clock::time_point now, bool oriented) {
+        for (int word = 0; word < (oriented ? 10 : 7); ++word) packet[word] = ntohl(packet[word]);
+        const float frame = std::bit_cast<float>(packet[6]);
+        if (packet[0] != (oriented ? 0x4c4d4134u : 0x4c4d4132u) || packet[2] != map || packet[3] != room ||
+            sequence_ - packet[1] > 15 || (packet[4] >> 16) >= 0x29c8 / 0x1c ||
+            (packet[5] >= 160 && !(oriented && packet[5] == kNoMotion)) ||
+            !(frame >= 0.0f && frame <= 2048.0f)) return;
+        if (oriented && (packet[7] > 0xffff || packet[8] > 0xffff || packet[9] > 0xffff)) return;
+        if (remoteMotions.size() >= 512 && !remoteMotions.contains(packet[4])) return;
+        auto& motion = remoteMotions[packet[4]];
+        if (motion.map == map && motion.room == room && now - motion.time < std::chrono::seconds(1) &&
+            s32(packet[1] - motion.sequence) < 0) return;
+        motion = {map, room, packet[5], packet[6], packet[1], now,
+                  {u16(packet[7]), u16(packet[8]), u16(packet[9])}, oriented};
     }
 
     bool update(u32 map, u32 local, bool advertise = true) {
@@ -1597,6 +1620,10 @@ public:
                 if (ver::pal()) receiveTreasure(packet);
                 continue;
             }
+            if (relay() && ver::pal() && (size == 28 || (size == 40 && ntohl(packet[0]) == 0x4c4d4134))) {
+                receiveMotion(packet, map, rd8(local + 0xb4), now, size == 40);
+                continue;
+            }
             if (relay() && size == sizeof(DecorPacket)) {
                 if (advertise && ver::pal() && map == kDecorMap)
                     receiveDecor(packet, rd8(local + 0xb4));
@@ -1627,19 +1654,6 @@ public:
                     recentVoiceTickets_[nextVoiceTicket_++ % recentVoiceTickets_.size()] = packet[4];
                     queuedVoice_ = packet[5];
                 }
-                continue;
-            }
-            if (relay() && ver::pal() && size == 28) {
-                for (int i = 0; i < 7; ++i) packet[i] = ntohl(packet[i]);
-                const float frame = std::bit_cast<float>(packet[6]);
-                if (packet[0] != 0x4c4d4132 || packet[2] != map || packet[3] != rd8(local + 0xb4) ||
-                    sequence_ - packet[1] > 15 || (packet[4] >> 16) >= 0x29c8 / 0x1c ||
-                    packet[5] >= 160 || !(frame >= 0.0f && frame <= 2048.0f)) continue;
-                if (remoteMotions.size() >= 512 && !remoteMotions.contains(packet[4])) continue;
-                auto& motion = remoteMotions[packet[4]];
-                if (motion.map == map && motion.room == packet[3] && now - motion.time < std::chrono::seconds(1) &&
-                    s32(packet[1] - motion.sequence) < 0) continue;
-                motion = {map, packet[3], packet[5], packet[6], packet[1], now};
                 continue;
             }
             if (relay() && size == 32) {
@@ -2374,12 +2388,14 @@ HLE(palfn_8006C954) {
         const bool partner = actor == coop::cachedPlayer(1);
         u32 identity = 0;
         bool renderRemoteBody = false;
+        SharedGhost* remoteGhost = nullptr;
         std::array<u32, 3> savedPosition{};
         if (!partner) {
-            for (const auto& [key, ghost] : ghosts) {
+            for (auto& [key, ghost] : ghosts) {
                 if (ghost.actor == actor && !ghost.captured && ghostThought(key, ghost) == ghost.thought &&
                     now - ghost.remoteStateTime < std::chrono::milliseconds(240)) {
                     identity = (ghost.type << 16) | ghost.row;
+                    remoteGhost = &ghost;
                     renderRemoteBody = !ghost.major && (ghost.remoteCombat & kVisibleBody);
                     if (renderRemoteBody)
                         for (u32 axis = 0; axis < 3; ++axis) {
@@ -2393,37 +2409,53 @@ HLE(palfn_8006C954) {
         }
         const u32 flags = rd32(actor + 0x40);
         if (renderRemoteBody) wr32(actor + 0x40, flags & ~0x6000u);
-        const auto restorePosition = [&] {
-            if (!renderRemoteBody) return;
+        const auto match = remoteMotions.find(identity);
+        const bool trackedActor = (partner && livePeer && type == 0) || identity != 0;
+        const RemoteMotion* motion = trackedActor && match != remoteMotions.end() ? &match->second : nullptr;
+        if (motion && (motion->map != rd32(VA(0x804D80C8)) || motion->room != rd8(actor + 0xb4) ||
+                       now - motion->time >= std::chrono::milliseconds(230))) motion = nullptr;
+        const bool rotate = motion && motion->hasRotation;
+        if (rotate && remoteGhost && !remoteGhost->tracedRotation && std::getenv("LM_ONLINE_TRACE_GHOSTS") &&
+            std::any_of(motion->rotation.begin(), motion->rotation.end(), [](u16 angle) { return angle != 0; })) {
+            remoteGhost->tracedRotation = true;
+            log("[online] applied peer ghost rotation: room %u row %u angles %u,%u,%u",
+                remoteGhost->room, remoteGhost->row, unsigned(motion->rotation[0]),
+                unsigned(motion->rotation[1]), unsigned(motion->rotation[2]));
+        }
+        std::array<u16, 3> savedRotation{};
+        if (rotate) {
+            for (size_t axis = 0; axis < kActorRotationFields.size(); ++axis) {
+                const u32 field = actor + kActorRotationFields[axis];
+                savedRotation[axis] = rd16(field);
+                wr16(field, motion->rotation[axis]);
+            }
+        }
+
+        const u32 nativeFrame = rd32(actor + 0xd0);
+        bool drawRemoteMotion = false;
+        if (motion && motion->slot != kNoMotion && (type == 0 || knownMotions.contains({type, motion->slot}))) {
+            const u32 animation = gu::call(c, 0x8006a790, {actor, motion->slot});
+            if (gu::inMem1(animation) && gu::inMem1(animation + 7)) {
+                drawRemoteMotion = true;
+                const float lastFrame = float(rd16(animation + 4));
+                wr32(actor + 0xc8, motion->slot);
+                gu::wrf(actor + 0xd0, std::min(lastFrame, std::bit_cast<float>(motion->frame)));
+            }
+        }
+        callOriginal(c, "palfn_8006C954");
+        if (drawRemoteMotion) {
+            wr32(actor + 0xc8, slot);
+            wr32(actor + 0xd0, nativeFrame);
+        }
+        if (rotate)
+            for (size_t axis = 0; axis < kActorRotationFields.size(); ++axis)
+                wr16(actor + kActorRotationFields[axis], savedRotation[axis]);
+        if (renderRemoteBody) {
             wr32(actor + 0x40, flags);
             for (u32 axis = 0; axis < 3; ++axis)
                 wr32(actor + 0x44 + axis * 4, savedPosition[axis]);
-        };
-        const auto match = remoteMotions.find(identity);
-        if ((partner ? livePeer && type == 0 : identity != 0) && match != remoteMotions.end()) {
-            const auto& motion = match->second;
-            if (motion.map == rd32(VA(0x804D80C8)) && motion.room == rd8(actor + 0xb4) &&
-                now - motion.time < std::chrono::milliseconds(230) &&
-                (type == 0 || knownMotions.contains({type, motion.slot}))) {
-                const u32 animation = gu::call(c, 0x8006a790, {actor, motion.slot});
-                if (gu::inMem1(animation) && gu::inMem1(animation + 7)) {
-                    const u32 nativeFrame = rd32(actor + 0xd0);
-                    const float lastFrame = float(rd16(animation + 4));
-                    wr32(actor + 0xc8, motion.slot);
-                    gu::wrf(actor + 0xd0, std::min(lastFrame, std::bit_cast<float>(motion.frame)));
-                    callOriginal(c, "palfn_8006C954");
-                    wr32(actor + 0xc8, slot);
-                    wr32(actor + 0xd0, nativeFrame);
-                    restorePosition();
-                    return;
-                }
-            }
         }
-        if (renderRemoteBody) {
-            callOriginal(c, "palfn_8006C954");
-            restorePosition();
-            return;
-        }
+        return;
     }
 #endif
     callOriginal(c, "palfn_8006C954");
