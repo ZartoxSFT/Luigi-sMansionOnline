@@ -4,9 +4,9 @@ import time
 import unittest
 
 from online_relay import (
-    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE,
+    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE, GHOST_ROOM_QUERY,
     KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
-    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, pause_fights, restored_captures, room_reply, treasure_reply,
+    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, pause_fights, restored_captures, room_ghosts, room_reply, treasure_reply,
 )
 
 
@@ -171,6 +171,17 @@ class CombatReplicationTest(unittest.TestCase):
         self.assertEqual(self.send(self.b, 2, 20, BODY, 600)[6:9], (13, BODY, 420))
         self.assertEqual(self.send(self.b, 3, 13, BODY, 420)[6:9],
                          (13, BODY | OWNER, 420))
+
+    def test_late_peer_can_pull_room_ghosts_without_claiming_ownership(self):
+        self.send(self.a, 1, 13, BODY | SUCTION, 420, row=0x4000)
+        self.send(self.a, 1, 12, BODY, 750, row=0x4001)
+        self.send(self.a, 2, 0, CAPTURED, 750, row=0x4001)
+        self.send(self.a, 1, 100, MAJOR, 900, row=0x7fff)
+        query = GHOST.pack(GHOST_ROOM_QUERY, 2, 2, 42, 0, 0, 0, 0, 0, 0, 0)
+        states = [GHOST.unpack(packet) for packet in room_ghosts(self.ledger, self.b, query, self.peers)]
+        self.assertEqual([(state[5], state[6], state[7], state[8]) for state in states],
+                         [(0x4000, 13, BODY | SUCTION, 420), (0x4001, 0, CAPTURED, 750)])
+        self.assertEqual(self.send(self.a, 2, 12, BODY | SUCTION, 421, row=0x4000)[7] & OWNER, OWNER)
 
     def test_major_hp_is_shared_only_in_matching_phase(self):
         phase_one, phase_two = 1 << 16, 2 << 16

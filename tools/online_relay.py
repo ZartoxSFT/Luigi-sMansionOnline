@@ -15,6 +15,7 @@ PACKET = struct.Struct("!4sIIIfffII16sIIII")
 GHOST = struct.Struct("!8I3f")
 GHOST_UPDATE = int.from_bytes(b"LMG5", "big")
 GHOST_REPLY = int.from_bytes(b"LMR5", "big")
+GHOST_ROOM_QUERY = int.from_bytes(b"LMGQ", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
@@ -269,6 +270,26 @@ def ghost_reply(ledger, address, data, peers):
     return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
 
 
+def room_ghosts(ledger, address, data, peers):
+    _, seq, game_map, room, offset, *_ = GHOST.unpack(data)
+    if game_map != 2 or offset > 64:
+        return
+    settings = (peers[address][1][13] >> 8) & 3
+    entries = sorted(
+        (key, ghost) for key, ghost in ledger.items()
+        if key[:3] == (settings, game_map, room) and not ghost.combat & MAJOR
+    )
+    for key, ghost in entries[offset:offset + 8]:
+        flags = CAPTURED if ghost.captured else ghost.combat & ~BEAM
+        # A query only observes. In particular it cannot take ownership or
+        # claim drops from a ghost the game has already caught.
+        if ghost.owner == address:
+            flags |= OWNER
+        if ghost.captor == address:
+            flags |= REWARD
+        yield GHOST.pack(GHOST_REPLY, seq, *key[1:], ghost.hp, flags, *ghost.position)
+
+
 @dataclass
 class TreasureAccount:
     address: tuple
@@ -451,6 +472,10 @@ def serve(server, checkpoint, ghost_count=1):
             continue
         if len(data) == GHOST.size:
             if address in peers and GHOST.unpack(data)[1:4] == peers[address][1][1:4]:
+                if int.from_bytes(data[:4], "big") == GHOST_ROOM_QUERY:
+                    for response in room_ghosts(ledger, address, data, peers):
+                        server.sendto(response, address)
+                    continue
                 response = ghost_reply(ledger, address, data, peers)
                 if response:
                     state = GHOST.unpack(response)

@@ -21,6 +21,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <tuple>
 #include <vector>
 #include <cstring>
 #include <bit>
@@ -75,14 +76,14 @@ struct SharedGhost {
     unsigned aiTicks{};
     bool eliteChecked{}, localTest{}, generated{}, major{}, fixedIdentity{};
     bool captured{}, acknowledged{}, pendingFinish{}, tracedPull{}, published{};
-    bool rewardRequested{}, rewardGranted{}, rewardDelivered{}, tracedVisible{};
+    bool rewardRequested{}, rewardGranted{}, rewardDelivered{}, tracedVisible{}, tracedSync{};
     std::chrono::steady_clock::time_point lastSuction{}, lastBeam{}, remoteStateTime{}, lastCombatReply{};
     u32 remoteCombat{};
     u16 bossPreviousPhase = 31, bossHeldPhase = 0xffff;
     u8 bossRevision{}, bossAppliedRevision = 0xff, bossVolleyRemaining{};
     std::chrono::steady_clock::time_point bossHoldStarted{};
     std::chrono::steady_clock::time_point remoteBeamTime{};
-    std::array<u32,3> position{};
+    std::array<u32,3> position{}, remotePosition{};
 };
 std::map<u32, SharedGhost> ghosts; // Local pool record to stable map placement.
 // The ordinary generator's native spawn action can be retried on a peer.
@@ -95,6 +96,14 @@ struct PendingSpawn {
     u32 room{}, type{}, row{};
 };
 std::vector<PendingSpawn> pendingSpawns;
+struct ScriptedGhostSnapshot {
+    u32 room, type, row, hp, combat;
+    std::array<u32, 3> position;
+    std::chrono::steady_clock::time_point received;
+};
+std::map<std::tuple<u32, u32, u32>, ScriptedGhostSnapshot> scriptedSnapshots;
+std::map<u32, u32> encounterActors; // native thought -> actor, before the script activates it
+
 using MotionKey = std::pair<u32, u32>; // character type and motion slot
 std::set<MotionKey> knownMotions;
 struct RemoteMotion {
@@ -452,19 +461,21 @@ HLE(update__13EnemyStrategyFv) {
     if (relay()) {
         const u32 actor = rd32(thought + 0x808);
         const u32 type = gu::inMem1(actor) ? rd32(actor + 0x3c) : 0;
+        if (type == 11 && rd32(strategy) == 0x8034c764 && encounterActors.size() < 128)
+            encounterActors.insert_or_assign(thought, actor);
         const u32 map = rd32(VA(0x804D80C8));
         if (arenaBoss(type) && map >= 9 && map <= 13 &&
             (type != kBowserBody || arenaStrategy(strategy, type, map)) &&
             findGhost(thought) == ghosts.end())
             majorGhostSpawn(thought, type);
     }
-    if (rd16(strategy + 0xc) != 0xffff || gu::inMem1(rd32(strategy + 0x14))) return;
     auto it = findGhost(thought);
     if (it == ghosts.end()) {
         registerEncounterGhost(thought);
         it = ghosts.find(thought);
     }
-    if (it == ghosts.end()) return;
+    if (it == ghosts.end() || rd16(strategy + 0xc) != 0xffff ||
+        gu::inMem1(rd32(strategy + 0x14))) return;
     auto& ghost = it->second;
     if (ghost.thought != thought || !ghost.color || ghost.captured ||
         ghostThought(it->first, ghost) != thought || rd32(thought + 0x808) != ghost.actor ||
@@ -495,6 +506,8 @@ void resetGhosts() {
     ghostGenerators.clear();
     scriptedSpawnOrdinals.clear();
     pendingSpawns.clear();
+    scriptedSnapshots.clear();
+    encounterActors.clear();
     remoteMotions.clear();
     knownMotions.clear();
     placements.clear();
@@ -532,14 +545,14 @@ void registerEncounterGhost(u32 thought) {
         const u32 local = coop::cachedPlayer(0);
         const u32 room = rd8(actor + 0xb4);
         const u32 flags = rd32(actor + 0x40);
-        if (!local || !gu::inMem1(local) || rd32(VA(0x804D80C8)) != 2 || room != rd8(local + 0xb4) ||
-            (flags & 0x6000) || ghostPhase(thought) != 4) return;
+        const u32 phase = ghostPhase(thought);
+        if (!gu::inMem1(local) || rd32(VA(0x804D80C8)) != 2 || room != rd8(local + 0xb4) ||
+            (flags & 0x6000) || phase < 4 || phase == 255) return;
         // A room script may move its ghosts on the very frame they activate.
         // Use the encounter's order for each species, independently of position.
         auto& next = scriptedSpawnOrdinals[{room, type}];
         if (next >= kScriptedRow - 1) return;
         row = kScriptedRow | next++;
-
     }
     auto& ghost = ghosts.emplace(thought, SharedGhost{type, row}).first->second;
     ghost.localTest = solo;
@@ -1519,6 +1532,17 @@ public:
                         sendMotion(map, room, (ghost.type << 16) | ghost.row, ghost.actor);
                 }
                 if (advertise && map == 2) {
+                    if (room != queriedGhostRoom_) {
+                        queriedGhostRoom_ = room;
+                        nextGhostQuery_ = 0;
+                    }
+                    if (sequence_ % 4 == 0) {
+                        constexpr u32 kGhostRoomQuery = 0x4c4d4751; // LMGQ
+                        std::array<u32, 11> query{kGhostRoomQuery, sequence_, map, room, nextGhostQuery_};
+                        nextGhostQuery_ = (nextGhostQuery_ + 8) % 72;
+                        for (auto& word : query) word = htonl(word);
+                        send(socket_, reinterpret_cast<const char*>(query.data()), sizeof(query), 0);
+                    }
                     for (const auto& [row, generator] : ghostGenerators) {
                         if (generator.room != room || rd32(generator.strategy + 8) != generator.actor ||
                             rd32(generator.actor + 0x80c) != row || rd32(generator.actor + 0x814) != generator.type) continue;
@@ -1663,6 +1687,12 @@ public:
                 bool finite = true;
                 for (int i = 8; i < 11; ++i) finite &= std::abs(std::bit_cast<float>(packet[i])) <= 1e6f;
                 if (!finite) continue;
+                if (map == 2 && packet[5] >= kScriptedRow && packet[5] < kGeneratedRow &&
+                    packet[4] > 1 && packet[4] < 0x29c8 / 0x1c && packet[6] < 100 &&
+                    !(packet[7] & (kMajor | kGhostOwner)) && scriptedSnapshots.size() < 256)
+                    scriptedSnapshots.insert_or_assign({packet[3], packet[4], packet[5]}, ScriptedGhostSnapshot{
+                        packet[3], packet[4], packet[5], packet[6], packet[7],
+                        {packet[8], packet[9], packet[10]}, now});
                 if (map == 2 && (packet[5] & kGeneratedRow) && !(packet[7] & (kGhostOwner | kMajor | kDormant))) {
                     const u32 row = (packet[5] & 0x7fff) >> 7;
                     const auto entry = ghostGenerators.find(row);
@@ -1703,9 +1733,15 @@ public:
                     if (!owner && (!g.major || samePhase) && (g.major || !(packet[7] & kDormant))) {
                         for (u32 axis = 0; axis < 3; ++axis) {
                             const u32 offset = axis * 4;
+                            g.remotePosition[axis] = packet[8 + axis];
                             wr32(g.actor + 0x44 + offset, packet[8 + axis]);
                             wr32(g.actor + 0x50 + offset, packet[8 + axis]);
                             wr32(g.actor + 0x5c + offset, packet[8 + axis]);
+                        }
+                        if (!g.tracedSync && std::getenv("LM_ONLINE_TRACE_GHOSTS")) {
+                            g.tracedSync = true;
+                            log("[online] applied peer ghost position: room %u row %u HP %u",
+                                g.room, g.row, packet[6]);
                         }
                     }
                     if (!owner && (!g.major || samePhase) && lastReceive_ != Clock::time_point{} &&
@@ -2107,6 +2143,7 @@ private:
     SOCKET socket_ = INVALID_SOCKET;
     bool started_ = false;
     u32 sequence_ = 0;
+    u32 queriedGhostRoom_ = 255, nextGhostQuery_{};
     u64 treasureEpoch_{};
     u32 lastTreasureReply_{};
     TreasureCounters earnedTreasure_{}, sharedTreasure_{}, appliedTreasure_{};
@@ -2167,6 +2204,63 @@ void applySharedBeam(Ctx& c, u32 room) {
         replayingBeam = true;
         gu::call(c, GU_SYM("fn_800C0F08"), {ghost.thought, event});
         replayingBeam = false;
+    }
+}
+
+void resumeScriptedGhosts(u32 room) {
+    const auto now = Clock::now();
+    for (auto item = scriptedSnapshots.begin(); item != scriptedSnapshots.end();) {
+        const auto& snapshot = item->second;
+        if (now - snapshot.received > std::chrono::milliseconds(750)) {
+            item = scriptedSnapshots.erase(item);
+            continue;
+        }
+        ++item;
+        // The Anteroom has native, preallocated gold ghosts. A late peer can
+        // bind one of those even when its local entrance script has not run.
+        if (snapshot.room != room || room != 42 || snapshot.type != 11 ||
+            !(snapshot.combat & (kVisibleBody | kCaptured)) ||
+            std::any_of(ghosts.begin(), ghosts.end(), [&](const auto& entry) {
+                const auto& ghost = entry.second;
+                return ghost.room == room && ghost.type == snapshot.type && ghost.row == snapshot.row;
+            })) continue;
+
+        for (const auto& [thought, actor] : encounterActors) {
+            if (!gu::inMem1(thought) || !gu::inMem1(actor) || rd32(thought + 0x808) != actor ||
+                rd32(actor + 0x3c) != snapshot.type || rd8(actor + 0xb4) != room ||
+                findGhost(thought) != ghosts.end()) continue;
+            const u32 strategy = rd32(thought + 0x800);
+            if (!gu::inMem1(strategy) || rd32(strategy) != 0x8034c764 ||
+                rd32(strategy + 4) != thought || gu::inMem1(rd32(strategy + 0x14))) continue;
+            const u16 phase = rd16(strategy + 0xe);
+            if (phase > 5 || rd16(strategy + 0xc) != 0xffff) continue;
+
+            auto& ghost = ghosts.emplace(thought, SharedGhost{snapshot.type, snapshot.row}).first->second;
+            ghost.fixedIdentity = true;
+            ghost.eliteChecked = true; // use the sender's already-initialized HP
+            bindGhostActor(ghost, thought);
+            ghost.remotePosition = snapshot.position;
+            ghost.remoteCombat = snapshot.combat;
+            ghost.remoteStateTime = now;
+            ghost.pendingFinish = (snapshot.combat & kCaptured) != 0;
+            const u32 hp = std::max(1u, snapshot.hp);
+            wr16(actor + 0xfc, hp);
+            wr32(thought + 0x89c, hp);
+            if (!ghost.pendingFinish) {
+                for (u32 axis = 0; axis < 3; ++axis) {
+                    const u32 offset = axis * 4;
+                    wr32(actor + 0x44 + offset, snapshot.position[axis]);
+                    wr32(actor + 0x50 + offset, snapshot.position[axis]);
+                    wr32(actor + 0x5c + offset, snapshot.position[axis]);
+                }
+                if (phase < 4) wr16(strategy + 0xc, 4);
+            }
+            auto& next = scriptedSpawnOrdinals[{room, snapshot.type}];
+            next = std::max(next, (snapshot.row & ~kScriptedRow) + 1);
+            if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+                log("[online] joined existing ghost: room %u row %u HP %u", room, snapshot.row, snapshot.hp);
+            break;
+        }
     }
 }
 
@@ -2280,18 +2374,31 @@ HLE(palfn_8006C954) {
         const bool partner = actor == coop::cachedPlayer(1);
         u32 identity = 0;
         bool renderRemoteBody = false;
+        std::array<u32, 3> savedPosition{};
         if (!partner) {
             for (const auto& [key, ghost] : ghosts) {
                 if (ghost.actor == actor && !ghost.captured && ghostThought(key, ghost) == ghost.thought &&
                     now - ghost.remoteStateTime < std::chrono::milliseconds(240)) {
                     identity = (ghost.type << 16) | ghost.row;
                     renderRemoteBody = !ghost.major && (ghost.remoteCombat & kVisibleBody);
+                    if (renderRemoteBody)
+                        for (u32 axis = 0; axis < 3; ++axis) {
+                            const u32 field = actor + 0x44 + axis * 4;
+                            savedPosition[axis] = rd32(field);
+                            wr32(field, ghost.remotePosition[axis]);
+                        }
                     break;
                 }
             }
         }
         const u32 flags = rd32(actor + 0x40);
         if (renderRemoteBody) wr32(actor + 0x40, flags & ~0x6000u);
+        const auto restorePosition = [&] {
+            if (!renderRemoteBody) return;
+            wr32(actor + 0x40, flags);
+            for (u32 axis = 0; axis < 3; ++axis)
+                wr32(actor + 0x44 + axis * 4, savedPosition[axis]);
+        };
         const auto match = remoteMotions.find(identity);
         if ((partner ? livePeer && type == 0 : identity != 0) && match != remoteMotions.end()) {
             const auto& motion = match->second;
@@ -2307,14 +2414,14 @@ HLE(palfn_8006C954) {
                     callOriginal(c, "palfn_8006C954");
                     wr32(actor + 0xc8, slot);
                     wr32(actor + 0xd0, nativeFrame);
-                    if (renderRemoteBody) wr32(actor + 0x40, flags);
+                    restorePosition();
                     return;
                 }
             }
         }
         if (renderRemoteBody) {
             callOriginal(c, "palfn_8006C954");
-            wr32(actor + 0x40, flags);
+            restorePosition();
             return;
         }
     }
@@ -2510,7 +2617,10 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
     const bool received = local && (visible || relay()) && client().update(map, local, visible);
     if (visible && relay()) {
         const u32 room = rd8(local + 0xB4);
-        if (map == 2) spawnRemoteGhosts(c, room);
+        if (map == 2) {
+            resumeScriptedGhosts(room);
+            spawnRemoteGhosts(c, room);
+        }
         applySharedBeam(c, room);
         grantCaptureRewards(c, room);
         finishRemoteCaptures(c, map, room);
