@@ -139,6 +139,7 @@ def action_reply(data, sender, peer):
 CAPTURED, OWNER, REWARD = 1, 2, 4
 SUCTION, BEAM, BODY, MAJOR, TARGET_PARTNER = 8, 16, 32, 64, 128
 COOPERATIVE_PULL = 1 << 24
+REPLICA_REPORT = 1 << 24  # Client-to-relay only.
 DORMANT = 1 << 25  # The same bit is a previous-phase field for arena bosses.
 ARENA_PHASES = {(10, 64): 22, (13, 213): 8, (11, 220): 13, (9, 221): 5, (9, 230): 27}
 ARENA_ATTACK, ARENA_PREVIOUS_MASK = 1 << 31, 31 << 25
@@ -169,10 +170,13 @@ def ghost_reply(ledger, address, data, peers):
     captured = bool(combat & CAPTURED)
     if (magic != GHOST_UPDATE or not 1 < kind < 0x29c8 // 0x1c or room > 255 or row >= 65536
             or not 0 <= hp <= (32767 if major else 99) or (captured and (game_map, kind) in ARENA_PHASES)
-            or combat & ~(COMBAT_BITS | CAPTURED | BOSS_ATTACK_BITS)
+            or combat & ~(COMBAT_BITS | CAPTURED | BOSS_ATTACK_BITS | REPLICA_REPORT)
             or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
-    dormant = not major and combat == DORMANT
+    replica = bool(combat & REPLICA_REPORT)
+    if replica and (major or (game_map, room, kind) != (2, 42, 11) or not 0x4000 <= row < 0x4010):
+        return
+    dormant = not major and combat & ~REPLICA_REPORT == DORMANT
     if combat & BOSS_ATTACK_BITS and not dormant:
         phase = (combat >> 16) & 255
         previous = (combat >> 25) & 31
@@ -193,9 +197,13 @@ def ghost_reply(ledger, address, data, peers):
         if ghost is None:
             return
         flags = CAPTURED | (ghost.combat & MAJOR) if ghost.captured else ghost.combat & ~BEAM
+        if address == ghost.owner:
+            flags |= OWNER
+        if address == ghost.captor:
+            flags |= REWARD
         return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
     if key not in ledger:
-        if dormant:
+        if dormant or replica:
             return
         if len(ledger) >= 4096:
             return
@@ -213,7 +221,7 @@ def ghost_reply(ledger, address, data, peers):
         if address == ghost.owner:
             previous = ghost.reports.get(address)
             if previous is None or 0 < (seq - previous[0]) % (1 << 32) < (1 << 31):
-                ghost.reports[address] = (seq, now, DORMANT)
+                ghost.reports[address] = (seq, now, combat)
                 ghost.combat = DORMANT
         flags = ghost.combat & ~BEAM
         if address == ghost.owner:
@@ -230,33 +238,40 @@ def ghost_reply(ledger, address, data, peers):
                 peer = peers.get(other)
                 if (peer is None or peer[1][2:4] != (game_map, room)
                         or (peer[1][13] & 0x380) != (pose[13] & 0x300)
-                        or now - time_seen >= 0.24):
+                        or now - time_seen >= (0.8 if 0x4000 <= row < 0x7fff and not major else 0.24)):
                     del ghost.reports[other]
             owner_record = ghost.reports.get(ghost.owner)
             wants_suction = bool(combat & SUCTION) and not major
             if wants_suction and (owner_record is None or not owner_record[2] & SUCTION):
                 ghost.owner = address
             elif owner_record is None:
+                if not replica:
+                    ghost.owner = address
+            elif not replica and owner_record[2] & REPLICA_REPORT and not owner_record[2] & SUCTION and now >= ghost.suction_until:
                 ghost.owner = address
             elif not major and now >= ghost.suction_until and not owner_record[2] & SUCTION:
                 def distance_sq(player):
                     x_pos, _, z_pos = peers[player][1][4:7]
                     return (x_pos - ghost.position[0]) ** 2 + (z_pos - ghost.position[2]) ** 2
 
-                nearest = min(ghost.reports, key=distance_sq)
-                if distance_sq(nearest) + 2500 < distance_sq(ghost.owner):
-                    ghost.owner = nearest
+                eligible = [player for player, report in ghost.reports.items()
+                            if not report[2] & (REPLICA_REPORT | DORMANT)]
+                if eligible:
+                    nearest = min(eligible, key=distance_sq)
+                    if distance_sq(nearest) + 2500 < distance_sq(ghost.owner):
+                        ghost.owner = nearest
             if wants_suction and address == ghost.owner:
                 ghost.suction_until = now + 0.5
             if not major:
-                ghost.hp = min(hp, ghost.hp)
+                if not replica or (address == ghost.owner and (wants_suction or captured)):
+                    ghost.hp = min(hp, ghost.hp)
             elif ((combat ^ ghost.combat) & 0xFF0000) == 0:
                 ghost.hp = min(hp, ghost.hp)
             if address == ghost.owner:
                 if major and (combat ^ ghost.combat) & 0xFF0000:
                     ghost.hp = hp
                 ghost.position, ghost.combat = (x, y, z), combat
-            if captured:
+            if captured and (not replica or address == ghost.owner):
                 ghost.captured, ghost.captor, ghost.position, ghost.hp = True, address, (x, y, z), 0
                 ghost.reports.clear()
     flags = (ghost.combat & ((COMBAT_BITS & ~BEAM) | BOSS_ATTACK_BITS))

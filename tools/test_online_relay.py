@@ -5,7 +5,7 @@ import unittest
 
 from online_relay import (
     BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE, GHOST_ROOM_QUERY,
-    KEYS, MAJOR, MOTION, ORIENTED_MOTION, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
+    KEYS, MAJOR, MOTION, ORIENTED_MOTION, OWNER, REPLICA_REPORT, REWARD, ROOM, SUCTION, TREASURE, VOICE,
     action_reply, boss_reply, decor_reply, ghost_reply, key_reply, motion_replies, pause_fights, restored_captures, room_ghosts, room_reply, treasure_reply,
 )
 
@@ -182,6 +182,24 @@ class CombatReplicationTest(unittest.TestCase):
         self.assertEqual([(state[5], state[6], state[7], state[8]) for state in states],
                          [(0x4000, 13, BODY | SUCTION, 420), (0x4001, 0, CAPTURED, 750)])
         self.assertEqual(self.send(self.a, 2, 12, BODY | SUCTION, 421, row=0x4000)[7] & OWNER, OWNER)
+
+    def test_late_replica_cannot_replace_visible_owner_with_hidden_state(self):
+        for address, x in ((self.a, 0), (self.b, 500)):
+            now, pose = self.peers[address]
+            self.peers[address] = now, (*pose[:4], x, 0, 0, *pose[7:])
+        row = 0x4000
+        self.assertIsNone(ghost_reply(
+            self.ledger, self.b,
+            GHOST.pack(GHOST_UPDATE, 1, 2, 42, 11, row, 10, BODY | REPLICA_REPORT, 500, 0, 0),
+            self.peers,
+        ))
+        self.assertEqual(self.send(self.a, 1, 10, BODY, 500, row=row)[7], BODY | OWNER)
+        self.assertEqual(self.send(self.b, 2, 1, REPLICA_REPORT, 499, row=row)[6:9], (10, BODY, 500))
+        self.assertEqual(self.send(self.b, 3, 0, DORMANT | REPLICA_REPORT, 0, row=row)[6:9], (10, BODY, 500))
+        self.assertEqual(self.send(self.b, 4, 0, CAPTURED | REPLICA_REPORT, 499, row=row)[6:9], (10, BODY, 500))
+        self.assertEqual(self.send(self.a, 2, 10, BODY, 510, row=row)[6:9], (10, BODY | OWNER, 510))
+        self.assertEqual(self.send(self.b, 5, 9, BODY | SUCTION | REPLICA_REPORT, 510, row=row)[7],
+                         BODY | SUCTION | OWNER)
 
     def test_only_ghost_owner_can_send_actor_angles_and_motion(self):
         self.send(self.a, 1, 13, BODY, 420, row=0x4000)

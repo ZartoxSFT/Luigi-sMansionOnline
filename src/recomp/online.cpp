@@ -156,6 +156,8 @@ constexpr u32 kPortraitRow = kGeneratedRow - 1;
 constexpr u32 kCaptured = 1, kGhostOwner = 2, kCaptureReward = 4;
 constexpr u32 kSuction = 8, kBeam = 16, kVisibleBody = 32, kMajor = 64, kTargetsPartner = 128;
 constexpr u32 kCooperativePull = 1u << 24, kDormant = 1u << 25;
+constexpr u32 kReplicaReport = 1u << 24; // Client-to-relay only.
+constexpr auto kGhostDrawHold = std::chrono::milliseconds(1100);
 constexpr u32 kArenaAttack = 1u << 31, kBossPreviousMask = 31u << 25;
 constexpr u32 kBossAttackMask = kArenaAttack | kBossPreviousMask;
 constexpr u32 kChaunceyType = 64, kChaunceyMap = 10;
@@ -771,7 +773,7 @@ void drawGhostPass(Ctx& c) {
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [key, ghost] : ghosts) {
             if (ghost.major || ghost.captured || !gu::inMem1(ghost.actor) ||
-                now - ghost.remoteStateTime >= std::chrono::milliseconds(240) ||
+                now - ghost.remoteStateTime >= kGhostDrawHold ||
                 ghostThought(key, ghost) != ghost.thought || rd32(ghost.thought + 0x808) != ghost.actor) continue;
             const u32 actor = ghost.actor;
             const u32 flags = rd32(actor + 0x40);
@@ -1530,11 +1532,12 @@ public:
                         const u32 hp = rd16(ghost.actor + 0xfc);
                         const u32 actorFlags = rd32(ghost.actor + 0x40);
                         if (!ghost.major && hp >= 100) continue;
-                        if (actorFlags & 0x6000) {
-                            // Dormant pool members may learn about a completed capture,
-                            // but must not publish their placeholder position or HP.
+                        const bool pulledLocally = now - ghost.lastSuction < std::chrono::milliseconds(140);
+                        if ((actorFlags & 0x6000) && !(ghost.replicaPool && pulledLocally)) {
+                            // A hidden replica polls the real encounter instead
+                            // of publishing its local entrance or idle state.
                             if (ghost.major) continue;
-                            const u32 status = ghost.published ? kDormant : kGhostOwner;
+                            const u32 status = ghost.replicaPool || !ghost.published ? kGhostOwner : kDormant;
                             std::array<u32, 11> report{kGhostReport, sequence_, map, room, ghost.type,
                                 ghost.row, 0, status};
                             for (auto& word : report) word = htonl(word);
@@ -1569,6 +1572,7 @@ public:
                         if (rd32(ghost.thought + 0x950) == 1) combat |= kTargetsPartner;
                         for (int i = 0; i < 3; ++i) ghost.position[i] = rd32(ghost.actor + 0x44 + 4*i);
                     }
+                    if (ghost.replicaPool) combat |= kReplicaReport;
                     std::array<u32, 11> state{kGhostReport, sequence_, map, ghost.room, ghost.type, ghost.row,
                         ghost.hp, combat, ghost.position[0], ghost.position[1], ghost.position[2]};
                     for (auto& word : state) word = htonl(word);
@@ -2471,7 +2475,7 @@ HLE(palfn_8006C954) {
         if (!partner) {
             for (auto& [key, ghost] : ghosts) {
                 if (ghost.actor == actor && !ghost.captured && ghostThought(key, ghost) == ghost.thought &&
-                    now - ghost.remoteStateTime < std::chrono::milliseconds(240)) {
+                    now - ghost.remoteStateTime < kGhostDrawHold) {
                     identity = (ghost.type << 16) | ghost.row;
                     remoteGhost = &ghost;
                     renderRemoteBody = !ghost.major && (ghost.remoteCombat & kVisibleBody);
