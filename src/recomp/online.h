@@ -16,6 +16,7 @@ bool prepareChaunceyVolley(u32 strategy);
 int ghostSuctionOwner(u32 thought);
 bool ghostCooperativePull(u32 actor);
 bool remoteGhostBeam(u32 thought);
+void drawGhostPass(Ctx& c);
 u32 ghostDrawAlpha(u32 actor, u32 alpha);
 void registerEncounterGhost(u32 thought);
 void ghostEvent(u32 thought, u32 message);

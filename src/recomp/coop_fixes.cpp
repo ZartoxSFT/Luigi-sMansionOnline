@@ -742,7 +742,8 @@ void markPulledByP2(u32 zako) {
 // player 1's nozzle. For an object player 2's suction is pulling it runs as player 2.
 HLE(fn_800C60B0) {
     const u32 zako = gu::inMem1(c.r[3]) ? rd32(c.r[3] + 4) : 0;
-    const bool p2 = fixes() && !off(0x100) && zako && pulledByP2(zako);
+    const bool p2 = !off(0x100) && zako &&
+        ((fixes() && pulledByP2(zako)) || (online::enabled() && online::ghostSuctionOwner(zako) == 1));
     if (p2) sAsPlayer2++;
     callOriginal(c, "fn_800C60B0");
     if (p2) sAsPlayer2--;
@@ -754,7 +755,8 @@ HLE(fn_80143174) {
     // points at it and player 1's does not (or player 2 has been pulling it).
     const u32 zako = c.r[4];
     const u32 a = gu::inMem1(zako) ? rd32(zako + 0x808) : 0;
-    bool p2 = false;
+    bool p2 = online::enabled() && !off(0x100) && !sAsPlayer2 &&
+              online::ghostSuctionOwner(zako) == 1;
     if (fixes() && !off(0x100) && sAsPlayer2 == 0 && gu::inMem1(a) && player(c, 1)) {
         const float aim1 = suctionAim(c, 0, a, 800.0f), aim2 = suctionAim(c, 1, a, 800.0f);
         p2 = (aim2 > 0.7f && aim1 < aim2) || (pulledByP2(zako) && aim2 > 0.0f && aim1 <= 0.7f);
@@ -776,7 +778,7 @@ HLE(fn_80143174) {
 // (fn_8012BF4C, fn_800AD39C(0)); a copy is filled the same way for player 2.
 HLE(fn_80145534) {
     callOriginal(c, "fn_80145534");
-    if (!fixes() || off(0x100) || !player(c, 1)) return;
+    if ((!fixes() && !online::enabled()) || off(0x100) || !player(c, 1)) return;
     if (!sP2Nozzle) {
         sP2Nozzle = hleAlloc(0x60, 8);
         for (u32 i = 0; i < 0x60; i += 4) wr32(sP2Nozzle + i, rd32(kSuction + i));
@@ -807,7 +809,7 @@ void onGhostMessage(Ctx& c) {
         if (msg == 9 && gu::inMem1(a)) {  // fishing begins: the player whose suction hooked it
             const int aiming = suctionPlayer(c, a, 1500.0f, -1.0f);
             const int peerOwner = online::ghostSuctionOwner(self);
-            const int who = aiming >= 0 ? aiming : peerOwner;
+            const int who = peerOwner >= 0 ? peerOwner : aiming;
             if (who >= 0 && rd32(self + 0x950) <= 1 && rd32(self + 0x950) != u32(who)) {
                 log("[coop] %08X (type %u) hooked by player %d's Poltergust (was dealing with player %u)", self, rd32(a + 0x3C),
                     who + 1, rd32(self + 0x950) + 1);

@@ -4,6 +4,7 @@
 #include "recomp/enhanced_lighting.h"
 #include "port/settings.h"
 #include "recomp/hle.h"
+#include "recomp/online.h"
 #include "recomp/interp.h"
 #include "recomp/runtime.h"
 #include "recomp/version.h"
@@ -136,13 +137,13 @@ HLE(fn_80060E70) {
         ~CharScope() { enh::setCharacterPass(prev); }
     } charScope(pass != 0x30);
     if (!sForce) return  // dev-only experiment (LM_EARLY_GHOSTS=1); the menu option is the beta lighting below
-        callOriginal(c, "fn_80060E70");
+        online::drawGhostPass(c);
     if (pass == 0x10) {
         c.r[3] &= ~0x30u;  // normal actors + ghosts, drawn directly
     } else if (pass == 0x30) {
         c.r[3] = (c.r[3] & ~0x30u) | 0x20;  // no case for 0x20: the ghost layer stays empty
     }
-    callOriginal(c, "fn_80060E70");
+    online::drawGhostPass(c);
 }
 
 // Early ghost lighting: the known cheat for the pre-release ghost look patches the channel

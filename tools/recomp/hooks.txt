@@ -394,6 +394,7 @@ fn_80151CC8 us pal jp
 fn_80059710 us pal jp
 
 # PAL chest setup and loot release, and the positional Poltergust effect update.
+palfn_8006C954 pal  # Actor model motion and frame
 palfn_80031670 pal  # Furniture placement
 palfn_80032A04 pal  # Furniture search and vacuum loot
 palfn_800EB8F8 pal  # Furniture item roll

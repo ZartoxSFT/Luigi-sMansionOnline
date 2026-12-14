@@ -4,7 +4,7 @@ import time
 import unittest
 
 from online_relay import (
-    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, ELEMENT, GHOST, GHOST_UPDATE,
+    BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE,
     KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, VOICE,
     action_reply, boss_reply, decor_reply, ghost_reply, key_reply, restored_captures, room_reply,
 )
@@ -99,6 +99,33 @@ class CombatReplicationTest(unittest.TestCase):
         reply = self.send(self.a, 2, 12, BODY | SUCTION, 42)
         self.assertEqual(reply[6:9], (12, BODY | SUCTION, 18))
         self.assertEqual(self.send(self.b, 2, 13, BODY | SUCTION, 23)[6:9], (12, BODY | SUCTION | OWNER | COOPERATIVE_PULL, 23))
+
+    def test_ordinary_ghost_moves_to_nearest_owner_and_lookup_does_not_vote(self):
+        for address, x in ((self.a, 0), (self.b, 500)):
+            now, pose = self.peers[address]
+            self.peers[address] = now, (*pose[:4], x, 0, 0, *pose[7:])
+        self.assertEqual(self.send(self.a, 1, 20, BODY, 460)[7] & OWNER, OWNER)
+        self.assertEqual(self.send(self.b, 1, 20, BODY, 462)[7] & OWNER, OWNER)
+        lookup = self.send(self.a, 2, 0, OWNER)
+        self.assertEqual(lookup[6:9], (20, BODY, 462))
+        self.assertEqual(self.send(self.a, 2, 18, BODY | SUCTION, 410)[7] & OWNER, OWNER)
+        self.assertEqual(self.send(self.b, 2, 18, BODY, 470)[6:9], (18, BODY | SUCTION, 410))
+        self.send(self.a, 3, 0, CAPTURED, 410)
+        self.assertEqual(self.send(self.b, 3, 0, OWNER)[7], CAPTURED)
+
+    def test_dormant_ghost_keeps_its_identity_health_and_position(self):
+        self.assertIsNone(ghost_reply(
+            self.ledger, self.a,
+            GHOST.pack(GHOST_UPDATE, 1, 2, 42, 11, 0x9381, 0, DORMANT, 0, 0, 0),
+            self.peers,
+        ))
+        self.assertEqual(self.send(self.a, 2, 13, BODY, 420)[6:9], (13, BODY | OWNER, 420))
+        self.assertEqual(self.send(self.a, 3, 0, DORMANT)[6:9], (13, DORMANT | OWNER, 420))
+        self.assertEqual(self.send(self.b, 3, 0, OWNER)[6:9], (13, DORMANT, 420))
+        self.assertEqual(self.send(self.a, 2, 13, BODY, 40)[6:9], (13, DORMANT | OWNER, 420))
+        self.assertEqual(self.send(self.a, 4, 13, BODY | (100 << 8), 426)[6:9],
+                         (13, BODY | (100 << 8) | OWNER, 426))
+        self.assertEqual(self.send(self.b, 4, 0, OWNER)[6:9], (13, BODY | (100 << 8), 426))
 
     def test_major_hp_is_shared_only_in_matching_phase(self):
         phase_one, phase_two = 1 << 16, 2 << 16

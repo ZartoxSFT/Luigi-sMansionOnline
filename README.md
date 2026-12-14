@@ -36,7 +36,7 @@ Pour accéder au menu console et aux modes de test, lancez `Lancer-Jeu.bat -Mode
 
 Pour essayer les deux fenêtres sur le même PC, choisissez **Héberger et jouer** puis ouvrez une seconde fois **Lancer-Jeu.bat** et rejoignez `127.0.0.1`. Cette seconde instance a son propre profil. Les fenêtres restent actives quand vous passez de l’une à l’autre. Le terminal de l’hôte indique la carte et la pièce de chaque joueur. Retrouvez-vous dans la même pièce pour voir les deux Luigi.
 
-Le PC qui lance le relais ou le bot doit avoir Python 3. Mettez le jeu et le relais à jour ensemble. Les deux joueurs utilisent la même version. L’hôte choisit le multiplicateur dans le lanceur. L’invité récupère automatiquement la valeur au moment de rejoindre. Les valeurs 1 à 4 règlent le nombre de placements de deux espèces ordinaires dans le manoir. La valeur par défaut est 1. Les fantômes portraits et les boss sont exclus.
+Le PC qui lance le relais ou le bot doit avoir Python 3. Mettez le jeu et le relais à jour ensemble. Les deux joueurs utilisent la même version. L’hôte choisit le multiplicateur dans le lanceur. L’invité récupère automatiquement la valeur au moment de rejoindre. Les valeurs 1 à 4 règlent le nombre de placements de deux espèces ordinaires dans le manoir. La valeur par défaut est 1. Les fantômes portraits et les boss sont exclus. En ligne, les petits fantômes des espèces compatibles ont 5 % de chances d’être élites.
 
 Le radar du mod indique la direction du partenaire sur la même carte. Ouvrez la carte du Game Boy Horror avec **Y** pour y voir sa tête de Luigi et son pseudo. Son modèle et son pseudo apparaissent dans la même pièce.
 

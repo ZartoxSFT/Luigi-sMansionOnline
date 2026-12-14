@@ -356,8 +356,8 @@ u32 portraitRecord(s32 idx) { return VA(0x803D5CD0) + 4 + 2 * u32(idx); }  // pl
 HLE(fn_800C0F08) {
     const u32 self = c.r[3];
     const u32 msg = inMem1(c.r[4]) ? rd32(c.r[4]) : 0;
+    if (coop::active()) coop::onGhostMessage(c);  // Resolve the Poltergust owner first.
     if (online::enabled() || online::soloEliteTest()) online::ghostEvent(self, msg);
-    if (coop::active()) coop::onGhostMessage(c);  // 2-player mode: messages from player 2
     cooptest::onMessage(self, msg);                // coop_test.cpp test aids (AI objects of the map)
     if (inMem1(self)) ghostlights::onCharacterEvent(rd32(self + 0x808), msg, self, c.r[4]);  // ghost_lights.cpp
     if (msg == 2 && inMem1(self)) enh::onGhostInBeam(rd32(self + 0x808));  // realistic flashlight flare

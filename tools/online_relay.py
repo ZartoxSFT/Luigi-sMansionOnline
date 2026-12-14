@@ -18,6 +18,7 @@ GHOST_REPLY = int.from_bytes(b"LMR5", "big")
 ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
+MOTION = struct.Struct("!4sIIIIIf")
 VOICE = struct.Struct("!4sIIIII")
 ELEMENT = struct.Struct("!4sIIIIIII")
 DECOR = struct.Struct("!4sIIIIIIIII")
@@ -135,6 +136,7 @@ def action_reply(data, sender, peer):
 CAPTURED, OWNER, REWARD = 1, 2, 4
 SUCTION, BEAM, BODY, MAJOR, TARGET_PARTNER = 8, 16, 32, 64, 128
 COOPERATIVE_PULL = 1 << 24
+DORMANT = 1 << 25  # The same bit is a previous-phase field for arena bosses.
 ARENA_PHASES = {(10, 64): 22, (13, 213): 8, (11, 220): 13, (9, 221): 5, (9, 230): 27}
 ARENA_ATTACK, ARENA_PREVIOUS_MASK = 1 << 31, 31 << 25
 BOSS_ATTACK_BITS = ARENA_ATTACK | ARENA_PREVIOUS_MASK
@@ -150,11 +152,15 @@ class GhostState:
     captured: bool = False
     captor: tuple | None = None
     reports: dict = field(default_factory=dict)
+    suction_until: float = 0.0
 
 
 def ghost_reply(ledger, address, data, peers):
     magic, seq, game_map, room, kind, row, hp, combat, x, y, z = GHOST.unpack(data)
     pose = peers[address][1]
+    lookup = combat == OWNER
+    if lookup:
+        combat = 0
     major = bool(combat & MAJOR)
     captured = bool(combat & CAPTURED)
     if (magic != GHOST_UPDATE or not 1 < kind < 0x29c8 // 0x1c or room > 255 or row >= 65536
@@ -162,7 +168,8 @@ def ghost_reply(ledger, address, data, peers):
             or combat & ~(COMBAT_BITS | CAPTURED | BOSS_ATTACK_BITS)
             or not all(abs(v) <= 1_000_000 for v in (x, y, z))):
         return
-    if combat & BOSS_ATTACK_BITS:
+    dormant = not major and combat == DORMANT
+    if combat & BOSS_ATTACK_BITS and not dormant:
         phase = (combat >> 16) & 255
         previous = (combat >> 25) & 31
         remaining = (combat >> 8) & 7
@@ -177,7 +184,15 @@ def ghost_reply(ledger, address, data, peers):
             return
     placement = game_map, room, kind, row
     key = ((pose[13] >> 8) & 3, *placement)
+    if lookup:
+        ghost = ledger.get(key)
+        if ghost is None:
+            return
+        flags = CAPTURED | (ghost.combat & MAJOR) if ghost.captured else ghost.combat & ~BEAM
+        return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
     if key not in ledger:
+        if dormant:
+            return
         if len(ledger) >= 4096:
             return
         ledger[key] = GhostState(hp, (x, y, z), address, combat)
@@ -185,6 +200,16 @@ def ghost_reply(ledger, address, data, peers):
     if bool(ghost.combat & MAJOR) != major:
         return
     now = time.monotonic()
+    if dormant and not ghost.captured:
+        if address == ghost.owner:
+            previous = ghost.reports.get(address)
+            if previous is None or 0 < (seq - previous[0]) % (1 << 32) < (1 << 31):
+                ghost.reports[address] = (seq, now, DORMANT)
+                ghost.combat = DORMANT
+        flags = ghost.combat & ~BEAM
+        if address == ghost.owner:
+            flags |= OWNER
+        return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
     if not ghost.captured:
         previous = ghost.reports.get(address)
         fresh = previous is None or 0 < (seq - previous[0]) % (1 << 32) < (1 << 31)
@@ -200,8 +225,20 @@ def ghost_reply(ledger, address, data, peers):
                     del ghost.reports[other]
             owner_record = ghost.reports.get(ghost.owner)
             wants_suction = bool(combat & SUCTION) and not major
-            if owner_record is None or (wants_suction and not owner_record[2] & SUCTION):
+            if wants_suction and (owner_record is None or not owner_record[2] & SUCTION):
                 ghost.owner = address
+            elif owner_record is None:
+                ghost.owner = address
+            elif not major and now >= ghost.suction_until and not owner_record[2] & SUCTION:
+                def distance_sq(player):
+                    x_pos, _, z_pos = peers[player][1][4:7]
+                    return (x_pos - ghost.position[0]) ** 2 + (z_pos - ghost.position[2]) ** 2
+
+                nearest = min(ghost.reports, key=distance_sq)
+                if distance_sq(nearest) + 2500 < distance_sq(ghost.owner):
+                    ghost.owner = nearest
+            if wants_suction and address == ghost.owner:
+                ghost.suction_until = now + 0.5
             if not major:
                 ghost.hp = min(hp, ghost.hp)
             elif ((combat ^ ghost.combat) & 0xFF0000) == 0:
@@ -285,6 +322,24 @@ def serve(server, checkpoint, ghost_count=1):
                 if response:
                     server.sendto(response, address)
             continue
+        if len(data) == MOTION.size:
+            if address not in peers:
+                continue
+            magic, seq, game_map, room, identity, motion, frame = MOTION.unpack(data)
+            pose = peers[address][1]
+            if (magic != b"LMA1" or (seq, game_map, room) != pose[1:4] or
+                    motion >= 160 or not 0 <= frame <= 2048):
+                continue
+            if identity:
+                key = ((pose[13] >> 8) & 3, game_map, room, identity >> 16, identity & 0xffff)
+                ghost = ledger.get(key)
+                if ghost is None or ghost.owner != address or ghost.captured:
+                    continue
+            for other, (arrival, remote) in peers.items():
+                if (other != address and now - arrival < 0.5 and remote[2:4] == pose[2:4] and
+                        not (remote[13] ^ pose[13]) & 0x300):
+                    server.sendto(MOTION.pack(b"LMA2", remote[1], game_map, room, identity, motion, frame), other)
+            continue
         if len(data) in (VOICE.size, ELEMENT.size, CANDLE.size):
             if address in peers:
                 for other, (arrival, remote) in peers.items():
@@ -318,7 +373,7 @@ def serve(server, checkpoint, ghost_count=1):
                     server.sendto(response, address)
             continue
         if len(data) == GHOST.size:
-            if address in peers and GHOST.unpack(data)[2:4] == peers[address][1][2:4]:
+            if address in peers and GHOST.unpack(data)[1:4] == peers[address][1][1:4]:
                 response = ghost_reply(ledger, address, data, peers)
                 if response:
                     state = GHOST.unpack(response)
