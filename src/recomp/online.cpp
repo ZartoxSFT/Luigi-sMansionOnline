@@ -75,7 +75,7 @@ struct SharedGhost {
     unsigned aiTicks{};
     bool eliteChecked{}, localTest{}, generated{}, major{}, fixedIdentity{};
     bool captured{}, acknowledged{}, pendingFinish{}, tracedPull{}, published{};
-    bool rewardRequested{}, rewardGranted{}, rewardDelivered{};
+    bool rewardRequested{}, rewardGranted{}, rewardDelivered{}, tracedVisible{};
     std::chrono::steady_clock::time_point lastSuction{}, lastBeam{}, remoteStateTime{}, lastCombatReply{};
     u32 remoteCombat{};
     u16 bossPreviousPhase = 31, bossHeldPhase = 0xffff;
@@ -407,12 +407,44 @@ HLE(update__22EnemyStrategyDecoratorFv) {
         }
 }
 
+namespace {
+void finishAnteroomAppearance(u32 strategy) {
+    if (!relay() || !ver::pal() || !gu::inMem1(strategy) || rd32(strategy) != 0x8034c764 ||
+        rd32(VA(0x804D80C8)) != 2 || rd16(strategy + 0xc) != 0xffff ||
+        gu::inMem1(rd32(strategy + 0x14))) return;
+
+    const u32 thought = rd32(strategy + 4);
+    if (!gu::inMem1(thought) || rd32(thought + 0x800) != strategy) return;
+    const auto entry = ghosts.find(thought);
+    if (entry == ghosts.end()) return;
+    const auto& ghost = entry->second;
+    if (ghost.type != 11 || ghost.room != 42 || !(ghost.row & kScriptedRow) ||
+        ghost.captured || ghost.pendingFinish || !gu::inMem1(ghost.actor) ||
+        rd32(thought + 0x808) != ghost.actor || !rd16(ghost.actor + 0xfc)) return;
+    const u32 local = coop::cachedPlayer(0);
+    if (!gu::inMem1(local) || rd8(local + 0xb4) != ghost.room || (rd32(local + 0x40) & 0x10)) return;
+
+    const u16 state = rd16(strategy + 0xe);
+    const u32 frames = rd32(strategy + 0x10);
+    // The entrance effect can finish without the script releasing an extra
+    // ghost. Move through the original states so the model and AI both start.
+    u16 next = 0xffff;
+    if (state == 4 && frames >= 60) next = 5;
+    if (state == 5 && frames >= 150 && rd8(ghost.actor + 0xe3) == 0) next = 4;
+    if (next == 0xffff) return;
+    wr16(strategy + 0xc, next);
+    if (std::getenv("LM_ONLINE_TRACE_GHOSTS"))
+        log("[online] native ghost appearance: room %u row %u phase %u -> %u", ghost.room, ghost.row, state, next);
+}
+}
+
 HLE(update__13EnemyStrategyFv) {
     const u32 strategy = c.r[3];
     if (relay() && ver::pal() && gu::inMem1(strategy) && rd16(strategy + 0xe) == 4) {
         const u32 pending = rd32(strategy + 4);
         if (gu::inMem1(pending) && rd32(pending + 0x800) == strategy) registerEncounterGhost(pending);
     }
+    finishAnteroomAppearance(strategy);
     callOriginal(c, "update__13EnemyStrategyFv");
     if ((!relay() && !soloEliteTest()) || !ver::pal() || !gu::inMem1(strategy)) return;
     const u32 thought = rd32(strategy + 4);
@@ -680,35 +712,45 @@ bool remoteGhostBeam(u32 thought) {
 }
 
 u32 ghostDrawAlpha(u32 actor, u32 alpha) {
-    if (!relay()) return alpha;
-    const auto now = std::chrono::steady_clock::now();
-    for (const auto& [key, ghost] : ghosts)
-        if (!ghost.major && ghost.actor == actor && !ghost.captured &&
-            ghostThought(key, ghost) == ghost.thought && now - ghost.remoteStateTime < std::chrono::milliseconds(240))
-            return (ghost.remoteCombat & kVisibleBody) ? ((ghost.remoteCombat >> 8) & 255) : 0;
+    static const bool trace = std::getenv("LM_ONLINE_TRACE_GHOSTS") != nullptr;
+    if (relay() && trace && alpha) {
+        for (auto& [key, ghost] : ghosts) {
+            if (ghost.actor != actor || ghost.tracedVisible || ghostThought(key, ghost) != ghost.thought) continue;
+            ghost.tracedVisible = true;
+            log("[online] ghost body visible: room %u row %u alpha %u", ghost.room, ghost.row, alpha);
+            break;
+        }
+    }
     return alpha;
 }
 
 void drawGhostPass(Ctx& c) {
-    std::vector<std::pair<u32, u32>> saved;
+    struct Appearance { u32 actor, flags; u8 alpha; };
+    std::vector<Appearance> saved;
     if (relay() && ver::pal()) {
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [key, ghost] : ghosts) {
-            if (ghost.major || ghost.captured || !ghost.published || !gu::inMem1(ghost.actor) ||
+            if (ghost.major || ghost.captured || !gu::inMem1(ghost.actor) ||
                 now - ghost.remoteStateTime >= std::chrono::milliseconds(240) ||
                 ghostThought(key, ghost) != ghost.thought || rd32(ghost.thought + 0x808) != ghost.actor) continue;
-            const u32 address = ghost.actor + 0x40;
-            const u32 flags = rd32(address);
+            const u32 actor = ghost.actor;
+            const u32 flags = rd32(actor + 0x40);
+            const u8 alpha = rd8(actor + 0xe3);
             const bool show = (ghost.remoteCombat & kVisibleBody) != 0;
             const u32 drawFlags = show ? flags & ~0x6000u : flags | 0x4000u;
-            if (flags != drawFlags) {
-                saved.emplace_back(address, flags);
-                wr32(address, drawFlags);
+            const u8 drawAlpha = show ? u8(ghost.remoteCombat >> 8) : 0;
+            if (flags != drawFlags || alpha != drawAlpha) {
+                saved.push_back({actor, flags, alpha});
+                wr32(actor + 0x40, drawFlags);
+                wr8(actor + 0xe3, drawAlpha);
             }
         }
     }
     callOriginal(c, "fn_80060E70");
-    for (const auto& [address, flags] : saved) wr32(address, flags);
+    for (const auto& [actor, flags, alpha] : saved) {
+        wr32(actor + 0x40, flags);
+        wr8(actor + 0xe3, alpha);
+    }
 }
 
 void elementHit(u32 thought, u32 message) {
@@ -2237,15 +2279,19 @@ HLE(palfn_8006C954) {
         if (type < 0x29c8 / 0x1c && slot < 160) knownMotions.emplace(type, slot);
         const bool partner = actor == coop::cachedPlayer(1);
         u32 identity = 0;
+        bool renderRemoteBody = false;
         if (!partner) {
             for (const auto& [key, ghost] : ghosts) {
                 if (ghost.actor == actor && !ghost.captured && ghostThought(key, ghost) == ghost.thought &&
                     now - ghost.remoteStateTime < std::chrono::milliseconds(240)) {
                     identity = (ghost.type << 16) | ghost.row;
+                    renderRemoteBody = !ghost.major && (ghost.remoteCombat & kVisibleBody);
                     break;
                 }
             }
         }
+        const u32 flags = rd32(actor + 0x40);
+        if (renderRemoteBody) wr32(actor + 0x40, flags & ~0x6000u);
         const auto match = remoteMotions.find(identity);
         if ((partner ? livePeer && type == 0 : identity != 0) && match != remoteMotions.end()) {
             const auto& motion = match->second;
@@ -2261,9 +2307,15 @@ HLE(palfn_8006C954) {
                     callOriginal(c, "palfn_8006C954");
                     wr32(actor + 0xc8, slot);
                     wr32(actor + 0xd0, nativeFrame);
+                    if (renderRemoteBody) wr32(actor + 0x40, flags);
                     return;
                 }
             }
+        }
+        if (renderRemoteBody) {
+            callOriginal(c, "palfn_8006C954");
+            wr32(actor + 0x40, flags);
+            return;
         }
     }
 #endif
