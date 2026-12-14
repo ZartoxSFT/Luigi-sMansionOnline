@@ -240,7 +240,10 @@ void callLuigiMessage(Ctx& c) {
         hpOrig = rds16(luigi + 0xFC);
         wr16(luigi + 0xFC, u32(scaleDown(hpOrig, k)) & 0xFFFF);
     }
+    const bool shareTreasure = online::tracksTreasure(luigi, id);
+    const auto treasureBefore = shareTreasure ? online::treasureCounters(luigi) : online::TreasureCounters{};
     callOriginal(c, "fn_800AEEA8");
+    if (shareTreasure) online::recordTreasure(luigi, treasureBefore);
     if (id == 34 && c.r[3] && inMem1(data) && inMem1(data + 0x88))
         online::keySpent(luigi, rd8(data + 0x88));
     if (rank) wr16(luigi + 0xFC, u32(hpOrig) & 0xFFFF);

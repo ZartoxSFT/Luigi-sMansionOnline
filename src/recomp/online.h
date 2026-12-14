@@ -2,6 +2,8 @@
 
 #include "recomp/ctx.h"
 
+#include <array>
+
 struct PADStatus;
 
 namespace recomp::online {
@@ -25,6 +27,10 @@ u32 eliteColor(u32 actor);
 void pad(PADStatus* pads);
 void onLuigiHealth(Ctx& c);
 void keySpent(u32 actor, u32 key);
+using TreasureCounters = std::array<u32, 12>;
+bool tracksTreasure(u32 actor, u32 message);
+TreasureCounters treasureCounters(u32 actor);
+void recordTreasure(u32 actor, const TreasureCounters& before);
 void applyRemoteAim(u32 actor);
 bool holdBossIntro(u32 map, u32 event);
 void drawMarkers();

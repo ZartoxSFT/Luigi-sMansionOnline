@@ -19,6 +19,7 @@ ROOM = struct.Struct("!4sIIII")
 KEYS = struct.Struct("!4sIII8I")
 BOSSES = struct.Struct("!4sIII")
 MOTION = struct.Struct("!4sIIIIIf")
+TREASURE = struct.Struct("!4sIII12I")
 VOICE = struct.Struct("!4sIIIII")
 ELEMENT = struct.Struct("!4sIIIIIII")
 DECOR = struct.Struct("!4sIIIIIIIII")
@@ -262,6 +263,50 @@ def ghost_reply(ledger, address, data, peers):
     return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, flags, *ghost.position)
 
 
+@dataclass
+class TreasureAccount:
+    address: tuple
+    reported: tuple
+    received: list = field(default_factory=lambda: [0] * 12)
+
+
+def treasure_reply(accounts, identities, address, data, peers, epoch, now):
+    magic, seq, session_hi, session_lo, *counters = TREASURE.unpack(data)
+    pose = peers[address][1]
+    if (magic != b"LMM1" or seq != pose[1] or pose[2] != 2 or not (session_hi or session_lo)
+            or any(counter > 0x7fffffff for counter in counters)):
+        return
+    identity = session_hi, session_lo
+    account = accounts.get(identity)
+    if account is None:
+        if len(accounts) >= 128:
+            inactive = next((key for key, entry in accounts.items() if entry.address not in peers), None)
+            if inactive is None:
+                return
+            del accounts[inactive]
+        account = accounts[identity] = TreasureAccount(address, tuple(counters))
+    elif account.address != address:
+        if account.address in peers:
+            return
+        account.address = address
+    if any(value < previous for value, previous in zip(counters, account.reported)):
+        return
+    identities[address] = identity
+    collected = [value - previous for value, previous in zip(counters, account.reported)]
+    account.reported = tuple(counters)
+    if any(collected):
+        for other, (arrival, remote) in peers.items():
+            remote_identity = identities.get(other)
+            if (other == address or now - arrival >= 5 or remote[2] != 2
+                    or (pose[13] ^ remote[13]) & 0x300 or remote_identity not in accounts):
+                continue
+            partner = accounts[remote_identity]
+            if partner.address == other:
+                partner.received = [min(total + delta, 0x7fffffff)
+                                    for total, delta in zip(partner.received, collected)]
+    return TREASURE.pack(b"LMM2", seq, *epoch, *account.received)
+
+
 def restored_captures(checkpoint):
     # Captures restored from disk keep their class and don't pay another reward.
     captures = {}
@@ -285,6 +330,9 @@ def serve(server, checkpoint, ghost_count=1):
     decor = restored_decor(checkpoint)
     decor_epoch = time.monotonic_ns() & 0xffffffff or 1
     mismatch_reported = False
+    treasure_accounts = {}
+    treasure_identities = {}
+    treasure_epoch = divmod(time.time_ns(), 1 << 32)
     while True:
         data, address = server.recvfrom(65535)
         if len(data) == 12 and data[:4] == b"LMQ1":
@@ -295,6 +343,7 @@ def serve(server, checkpoint, ghost_count=1):
         for peer, (arrival, _) in list(peers.items()):
             if now - arrival >= 5:
                 del peers[peer]
+                treasure_identities.pop(peer, None)
                 print(f"Joueur parti : {peer[0]}:{peer[1]}", flush=True)
         if len(peers) < 2:
             mismatch_reported = False
@@ -319,6 +368,13 @@ def serve(server, checkpoint, ghost_count=1):
                     key = (pose[13] >> 8) & 3, pose[3]
                     if key in decor:
                         checkpoint.write("decor", key, [list(entry) for entry in decor[key]])
+                if response:
+                    server.sendto(response, address)
+            continue
+        if len(data) == TREASURE.size:
+            if address in peers:
+                response = treasure_reply(treasure_accounts, treasure_identities, address, data,
+                                          peers, treasure_epoch, now)
                 if response:
                     server.sendto(response, address)
             continue

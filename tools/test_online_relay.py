@@ -5,9 +5,43 @@ import unittest
 
 from online_relay import (
     BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE,
-    KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, VOICE,
-    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, restored_captures, room_reply,
+    KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
+    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, restored_captures, room_reply, treasure_reply,
 )
+
+
+class TreasureSharingTest(unittest.TestCase):
+    def test_loot_is_credited_once_across_rooms_and_rejoins(self):
+        alice = ("127.0.0.1", 21000)
+        bob = ("127.0.0.1", 21001)
+        bob_rejoined = ("127.0.0.1", 21002)
+        peers, accounts, identities = {}, {}, {}
+        now, epoch = 20, (1, 200)
+
+        def send(address, player, seq, coins, bills=0, settings=0, room=42, packet_seq=None):
+            peers[address] = (now, (b"LMP7", seq, 2, room, *([0] * 9), settings))
+            packet = TREASURE.pack(b"LMM1", packet_seq if packet_seq is not None else seq,
+                                   0, player, coins, bills, *([0] * 10))
+            reply = treasure_reply(accounts, identities, address, packet, peers, epoch, now)
+            if reply:
+                return TREASURE.unpack(reply)[4:6]
+
+        self.assertEqual(send(alice, 1, 1, 50), (0, 0))
+        self.assertEqual(send(bob, 2, 1, 0, room=41), (0, 0))
+        self.assertEqual(send(alice, 1, 2, 51), (0, 0))
+        self.assertEqual(send(alice, 1, 3, 51), (0, 0))
+        self.assertIsNone(send(alice, 1, 4, 70, packet_seq=3))
+        self.assertIsNone(send(alice, 1, 5, 50))
+        self.assertEqual(send(bob, 2, 2, 0, 2, room=41), (1, 0))
+        self.assertEqual(send(alice, 1, 6, 51), (0, 2))
+
+        del peers[bob]
+        self.assertEqual(send(bob_rejoined, 2, 1, 0, 2), (1, 0))
+        self.assertEqual(send(alice, 1, 7, 52), (0, 2))
+        self.assertEqual(send(bob_rejoined, 2, 2, 0, 2), (2, 0))
+        self.assertEqual(send(bob_rejoined, 2, 3, 0, 2, settings=0x100), (2, 0))
+        self.assertEqual(send(alice, 1, 8, 53), (0, 2))
+        self.assertEqual(send(bob_rejoined, 2, 4, 0, 2), (2, 0))
 
 
 class FurnitureSearchTest(unittest.TestCase):

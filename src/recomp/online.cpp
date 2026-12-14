@@ -1026,6 +1026,8 @@ constexpr u32 kElementReply = 0x4c4d4532; // LME2
 constexpr u32 kCandleReport = 0x4c4d4631; // LMF1
 constexpr u32 kCandleReply = 0x4c4d4632; // LMF2
 bool replayingVoice = false;
+constexpr u32 kTreasureReport = 0x4c4d4d31; // LMM1
+constexpr u32 kTreasureReply = 0x4c4d4d32; // LMM2
 constexpr u32 kDecorReport = 0x4c4d4433; // LMD3
 constexpr u32 kDecorReply = 0x4c4d4434; // LMD4
 constexpr u32 kDecorMap = 2;
@@ -1075,6 +1077,10 @@ bool rollFurnitureLoot(Ctx& c, u32 actor, FurnitureLoot& loot) {
 }
 
 using Packet = std::array<u32, 17>;
+using TreasurePacket = std::array<u32, 4 + TreasureCounters{}.size()>;
+constexpr u32 kTreasureOffset = 0x12f4;
+constexpr u32 kTreasureLimit = 0x7fffffff;
+
 using KeyBits = std::array<u32, 8>;
 bool luigiVoice(u32 id) { return id >= 0x2800 && id <= 0x28ff; }
 
@@ -1267,6 +1273,49 @@ public:
         }
     }
 
+    void recordTreasure(const TreasureCounters& before, const TreasureCounters& after) {
+        if (!treasureEpoch_) return;
+        for (size_t i = 0; i < before.size(); ++i)
+            if (after[i] > before[i])
+                earnedTreasure_[i] = u32(std::min<u64>(kTreasureLimit, u64(earnedTreasure_[i]) + after[i] - before[i]));
+    }
+
+    void sendTreasure() {
+        static const u64 identity = u64(std::chrono::system_clock::now().time_since_epoch().count()) ^
+                                    (u64(GetCurrentProcessId()) << 32);
+        TreasurePacket packet{kTreasureReport, sequence_, u32(identity >> 32), u32(identity)};
+        std::copy(earnedTreasure_.begin(), earnedTreasure_.end(), packet.begin() + 4);
+        for (auto& word : packet) word = htonl(word);
+        send(socket_, reinterpret_cast<const char*>(packet.data()), sizeof(packet), 0);
+    }
+
+    void receiveTreasure(const Packet& wire) {
+        const u32 sequence = ntohl(wire[1]);
+        if (ntohl(wire[0]) != kTreasureReply || sequence_ - sequence > 15 ||
+            (treasureEpoch_ && s32(sequence - lastTreasureReply_) <= 0)) return;
+        const u64 epoch = (u64(ntohl(wire[2])) << 32) | ntohl(wire[3]);
+        if (!epoch) return;
+        if (treasureEpoch_ != epoch) appliedTreasure_ = {};
+        treasureEpoch_ = epoch;
+        lastTreasureReply_ = sequence;
+        for (size_t i = 0; i < sharedTreasure_.size(); ++i)
+            sharedTreasure_[i] = std::min(u32(ntohl(wire[i + 4])), kTreasureLimit);
+    }
+
+    void applyTreasure(u32 actor) {
+        for (size_t i = 0; i < sharedTreasure_.size(); ++i) {
+            if (sharedTreasure_[i] <= appliedTreasure_[i]) continue;
+            const u32 delta = sharedTreasure_[i] - appliedTreasure_[i];
+            const u32 field = actor + kTreasureOffset + u32(i) * 4;
+            const u32 limit = i < 2 ? kTreasureLimit : i < 9 ? 255u : 65535u;
+            wr32(field, u32(std::min<u64>(limit, u64(rd32(field)) + delta)));
+            appliedTreasure_[i] = sharedTreasure_[i];
+            if (std::getenv("LM_ONLINE_TRACE_TREASURE"))
+                log("[online] shared treasure applied: slot %u, gain %u, total %u",
+                    unsigned(i), delta, rd32(field));
+        }
+    }
+
     void sendMotion(u32 map, u32 room, u32 identity, u32 actor) {
         const u32 slot = rd32(actor + 0xc8), frame = rd32(actor + 0xd0);
         const float time = std::bit_cast<float>(frame);
@@ -1333,7 +1382,10 @@ public:
             for (auto& field : packet) field = htonl(field);
             send(socket_, reinterpret_cast<const char*>(packet.data()), relay() ? sizeof(packet) : 36, 0);
             if (relay()) {
-                if (ver::pal()) sendMotion(map, room, 0, local);
+                if (ver::pal()) {
+                    sendMotion(map, room, 0, local);
+                    if (map == 2 && sequence_ % 4 == 0) sendTreasure();
+                }
                 if (advertise && ver::pal() && map == kDecorMap && room < kDecorRooms) {
                     const auto& decor = decorRooms_[room];
                     for (const auto& [key, search] : decor.furniture)
@@ -1469,6 +1521,10 @@ public:
             if (size == SOCKET_ERROR) {
                 if (WSAGetLastError() == WSAEMSGSIZE) continue;
                 break;
+            }
+            if (relay() && size == sizeof(TreasurePacket)) {
+                if (ver::pal()) receiveTreasure(packet);
+                continue;
             }
             if (relay() && size == sizeof(DecorPacket)) {
                 if (advertise && ver::pal() && map == kDecorMap)
@@ -1996,6 +2052,9 @@ private:
     SOCKET socket_ = INVALID_SOCKET;
     bool started_ = false;
     u32 sequence_ = 0;
+    u64 treasureEpoch_{};
+    u32 lastTreasureReply_{};
+    TreasureCounters earnedTreasure_{}, sharedTreasure_{}, appliedTreasure_{};
     Clock::time_point lastSend_{};
     Clock::time_point lastReceive_{};
     Clock::time_point lastRoomReply_{};
@@ -2125,6 +2184,34 @@ void refreshGuidePeer() {
 
 }  // namespace
 #endif
+
+bool tracksTreasure([[maybe_unused]] u32 actor, [[maybe_unused]] u32 message) {
+#ifdef _WIN32
+    // Native Luigi messages for pickups, including loose coins, bills and gems.
+    return relay() && ver::pal() && actor && actor == coop::cachedPlayer(0) &&
+           rd32(VA(0x804D80C8)) == 2 &&
+           (message == 19 || message == 38 || message == 39 || message == 45);
+#else
+    return false;
+#endif
+}
+
+TreasureCounters treasureCounters(u32 actor) {
+    TreasureCounters counters{};
+#ifdef _WIN32
+    for (size_t i = 0; i < counters.size(); ++i)
+        counters[i] = rd32(actor + kTreasureOffset + u32(i) * 4);
+#else
+    (void)actor;
+#endif
+    return counters;
+}
+
+void recordTreasure([[maybe_unused]] u32 actor, [[maybe_unused]] const TreasureCounters& before) {
+#ifdef _WIN32
+    client().recordTreasure(before, treasureCounters(actor));
+#endif
+}
 
 // PAL's actor model update consumes the selected key and frame. Substitute
 // those only during model evaluation, leaving local gameplay controllers alone.
@@ -2365,7 +2452,10 @@ void frame([[maybe_unused]] Ctx& c, [[maybe_unused]] u32 map, [[maybe_unused]] u
         client().playElementHits(c, map, room);
         client().applyRoomProgress(c, map, room);
         if (map == kDecorMap) client().playFurniture(c, room);
-        if (map == 2) client().applyKeys(c, local);
+        if (map == 2) {
+            client().applyKeys(c, local);
+            if (ver::pal()) client().applyTreasure(local);
+        }
         client().applyBossProgress(map);
     }
     const bool show = received && (visible || relay());
