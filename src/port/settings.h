@@ -115,7 +115,7 @@ struct EnhancementSettings {
     bool twoPlayer = false;             // unused 2-player mode, P2 on controller port 2 (src/recomp/coop.cpp)
     bool coopImprovements = false;      // co-op fixes on top of the 2-player mode (src/recomp/coop_fixes.cpp)
     bool earlyGhostLighting = false;  // "Ghost shading: Beta" = the known beta-shading cheat (fn_800581E8 channel setup)
-    bool skipCutscenes = false;  // START skips cutscenes (src/recomp/skip.cpp)
+    bool skipCutscenes = true;  // START skips cutscenes (src/recomp/skip.cpp)
     bool fastForwardKey = true;  // holding Tab runs the game at high speed (src/recomp/skip.cpp)
     bool portalClipFix = true;   // rooms behind a doorway near the camera don't vanish (src/recomp/portal_fix.cpp)
     // Debug: the game's own compiled-in debug switches (src/recomp/dev_tools.cpp)

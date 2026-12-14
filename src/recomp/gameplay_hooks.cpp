@@ -359,6 +359,12 @@ u32 portraitRecord(s32 idx) { return VA(0x803D5CD0) + 4 + 2 * u32(idx); }  // pl
 HLE(fn_800C0F08) {
     const u32 self = c.r[3];
     const u32 msg = inMem1(c.r[4]) ? rd32(c.r[4]) : 0;
+    // A mirrored Poltergust can reach its mouth a frame earlier. The
+    // authoritative player's completion releases the encounter and its loot.
+    if (msg == 3 && online::waitingForRemoteCapture(self)) {
+        c.r[3] = 0;
+        return;
+    }
     if (coop::active()) coop::onGhostMessage(c);  // Resolve the Poltergust owner first.
     if (online::enabled() || online::soloEliteTest()) online::ghostEvent(self, msg);
     cooptest::onMessage(self, msg);                // coop_test.cpp test aids (AI objects of the map)

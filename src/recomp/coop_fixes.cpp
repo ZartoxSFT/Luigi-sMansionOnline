@@ -755,9 +755,9 @@ HLE(fn_80143174) {
     // points at it and player 1's does not (or player 2 has been pulling it).
     const u32 zako = c.r[4];
     const u32 a = gu::inMem1(zako) ? rd32(zako + 0x808) : 0;
-    bool p2 = online::enabled() && !off(0x100) && !sAsPlayer2 &&
-              online::ghostSuctionOwner(zako) == 1;
-    if (fixes() && !off(0x100) && sAsPlayer2 == 0 && gu::inMem1(a) && player(c, 1)) {
+    const int owner = online::ghostSuctionOwner(zako);
+    bool p2 = !off(0x100) && !sAsPlayer2 && owner == 1;
+    if (owner < 0 && fixes() && !off(0x100) && sAsPlayer2 == 0 && gu::inMem1(a) && player(c, 1)) {
         const float aim1 = suctionAim(c, 0, a, 800.0f), aim2 = suctionAim(c, 1, a, 800.0f);
         p2 = (aim2 > 0.7f && aim1 < aim2) || (pulledByP2(zako) && aim2 > 0.0f && aim1 <= 0.7f);
     }
@@ -779,12 +779,14 @@ HLE(fn_80143174) {
 HLE(fn_80145534) {
     callOriginal(c, "fn_80145534");
     if ((!fixes() && !online::enabled()) || off(0x100) || !player(c, 1)) return;
-    if (!sP2Nozzle) {
-        sP2Nozzle = hleAlloc(0x60, 8);
-        for (u32 i = 0; i < 0x60; i += 4) wr32(sP2Nozzle + i, rd32(kSuction + i));
-    }
+    const u32 nozzle = rd32(kSuction + 0xe0);
+    if (!gu::inMem1(nozzle)) return;
+    if (!sP2Nozzle) sP2Nozzle = hleAlloc(0x60, 8);
+    if (!sP2Nozzle) return;
+    // Keep model/scene-owned pointers fresh when the game replaces the record.
+    for (u32 i = 0; i < 0x60; i += 4) wr32(sP2Nozzle + i, rd32(nozzle + i));
     sAsPlayer2++;
-    gu::call(c, VA(0x8012BF4C), {sP2Nozzle}, {double(gu::rdf(c.r[2] - 0x51F0))});
+    gu::call(c, VA(0x8012BF4C), {sP2Nozzle}, {double(gu::rdf(c.r[2] - VOFF(0x51f0, 0x5158)))});
     sAsPlayer2--;
 }
 

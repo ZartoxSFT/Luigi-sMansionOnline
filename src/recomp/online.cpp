@@ -650,10 +650,14 @@ int ghostSuctionOwner(u32 thought) {
     if (it == ghosts.end() || it->second.thought != thought || it->second.captured) return -1;
     const auto& ghost = it->second;
     const auto now = std::chrono::steady_clock::now();
-    if (now - ghost.lastSuction < std::chrono::milliseconds(140)) return 0;
     if ((ghost.remoteCombat & kSuction) &&
-        now - ghost.remoteStateTime < std::chrono::milliseconds(180)) return 1;
+        now - ghost.remoteStateTime < std::chrono::milliseconds(240)) return 1;
+    if (now - ghost.lastSuction < std::chrono::milliseconds(140)) return 0;
     return -1;
+}
+
+bool waitingForRemoteCapture(u32 thought) {
+    return thought != completingRemoteThought && ghostSuctionOwner(thought) == 1;
 }
 
 bool ghostCooperativePull(u32 actor) {
@@ -1355,10 +1359,11 @@ public:
                 const u32 mode = rd32(local + 0x1180);
                 const u32 element = mode == 6 ? 1u : rd32(local + kLuigiElement);
                 if (element >= 1 && element <= 4) packet[16] |= element << kElementShift;
-                if ((mode >= 2 && mode <= 4) || mode == 6) packet[16] |= kBlowing;
+                const bool blowing = (mode >= 2 && mode <= 4) || mode == 6;
+                if (blowing) packet[16] |= kBlowing;
+                else if (mode == 1 || gu::inMem1(rd32(local + 0x80C + 0xA8))) packet[16] |= kSuctionActive;
                 if (!advertise) packet[16] |= kPeerInCutscene;
                 packet[16] |= kReviveSupported | kSuctionKnown;
-                if (mode == 1 || gu::inMem1(rd32(local + 0x80C + 0xA8))) packet[16] |= kSuctionActive;
                 bool aimValid = false;
                 if (ver::pal() && (packet[16] & (kSuctionActive | kBlowing)))
                     packet[14] |= u32(encodeAim(local, aimValid)) << 16;
@@ -1747,13 +1752,21 @@ public:
             remotePad.stickX=s8(latest_[14]>>8); remotePad.stickY=s8(latest_[14]);
             remotePad.substickX=s8(latest_[15]>>24); remotePad.substickY=s8(latest_[15]>>16);
             remotePad.triggerLeft=u8(latest_[15]>>8); remotePad.triggerRight=u8(latest_[15]);
-            if (latest_[16] & kBlowing) {
-                remotePad.button |= PAD_TRIGGER_L;
-                remotePad.triggerLeft = std::max<u8>(remotePad.triggerLeft, 180);
-            }
-            if (latest_[16] & kSuctionActive) {
-                remotePad.button |= PAD_TRIGGER_R;
-                remotePad.triggerRight = std::max<u8>(remotePad.triggerRight, 180);
+            if (latest_[16] & kSuctionKnown) {
+                // A held trigger can be ignored by the native game while Luigi
+                // is stunned, changing elements, or finishing a scripted action.
+                // Drive the puppet from the nozzle's actual state instead.
+                remotePad.button &= u16(~(PAD_TRIGGER_L | PAD_TRIGGER_R));
+                remotePad.triggerLeft = 0;
+                remotePad.triggerRight = 0;
+                if (latest_[16] & kBlowing) {
+                    remotePad.button |= PAD_TRIGGER_L;
+                    remotePad.triggerLeft = 180;
+                }
+                if (latest_[16] & kSuctionActive) {
+                    remotePad.button |= PAD_TRIGGER_R;
+                    remotePad.triggerRight = 180;
+                }
             }
             if (!advertise || m.peerCutscene || m.down) remotePad = {};
             std::lock_guard lock(markerMutex);

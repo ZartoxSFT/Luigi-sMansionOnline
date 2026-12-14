@@ -297,11 +297,11 @@ fn_80020654 us pal jp
 # fn_8001CEAC: view 0 -> 1 in the split screen, the suction state's nozzle record of fn_80145534 for
 # player 2) while player 2's Poltergust points at it and player 1's does not; fn_800C60B0 (an object
 # being pulled in) then follows player 2's nozzle.
-fn_80143174
-fn_80145534
-fn_800C60B0
-fn_800AC164
-fn_8001CEAC
+fn_80143174 us pal
+fn_80145534 us pal
+fn_800C60B0 us pal
+fn_800AC164 us pal
+fn_8001CEAC us pal
 
 # Enhanced lighting (src/recomp/enhanced_lighting.cpp, docs/RENDERING.md): the main 3D view of the
 # game scene is bracketed to send the frame's extra lights and the scene-end marker (bloom,

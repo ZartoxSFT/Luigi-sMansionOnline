@@ -534,9 +534,9 @@ The earlier "broken / can get stuck" state was not reproduced.
 
 ### Limitations
 
-- Only the opening and event scripts are covered. Sequences played by game code rather
-  than an event script (if any: e.g. room-clear light/chest camera, boss defeat
-  animations, the ending and credits) are not skippable; Tab fast-forward works on them.
+- START also recognizes the ending, credits and movie scenes. In the mansion,
+  it recognizes native sequences when the HUD is hidden and Luigi is stopped.
+  Sequences that leave Luigi in control still use the regular fast-forward key.
 - Timing that depends on wall-clock time (disc reads, audio) does not speed up; the
   number of frames a loading pause lasts can therefore differ from a watched run.
 - Music keeps playing at normal speed (muted) during a skip, so after a skip a track

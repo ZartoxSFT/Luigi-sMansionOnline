@@ -16,6 +16,7 @@ void ghostPlaced(u32 pool, u32 type, u32 row, bool major);
 void ghostVacuumTick(u32 actor);
 bool prepareChaunceyVolley(u32 strategy);
 int ghostSuctionOwner(u32 thought);
+bool waitingForRemoteCapture(u32 thought);
 bool ghostCooperativePull(u32 actor);
 bool remoteGhostBeam(u32 thought);
 void drawGhostPass(Ctx& c);

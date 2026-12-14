@@ -13,9 +13,8 @@
 //     around scene changes).
 //   <LUIGISTOP> sets bit 0x10 of Luigi's +0x40 flags, <LUIGIFREE> clears it.
 //   <SAVE> requests the save screen through 0x804D80C4 (r13+0x164) = 5.
-// A cutscene can be skipped while the opening scene runs, or while an event
-// script runs with the HUD hidden or Luigi stopped. Choices and the save screen
-// suspend the skip (the player answers them); it resumes afterwards.
+// Use the original game updates at high speed so cinematics still commit their
+// side effects. Leave interactive choices and save prompts to the player.
 #include "recomp/skip.h"
 
 #include "port/install.h"
@@ -23,6 +22,7 @@
 #include "recomp/gx_bridge.h"
 #include "recomp/hle.h"
 #include "recomp/menu.h"
+#include "recomp/online.h"
 #include "recomp/version.h"
 
 #include <dolphin/pad.h>
@@ -46,16 +46,15 @@ namespace {
 using clock = std::chrono::steady_clock;
 
 // USA addresses; VA() gives the running version's (version.h).
-#define kCurScene VA(0x804CFF98)
+#define kCurSceneId VA(0x804D80A0)
 #define kMenuOff VA(0x804D8088)
 #define kModeRequest VA(0x804D80C4)
 #define kEnManagerPtr VA(0x804D8C60)  // r13+0xD00
 #define kCharacterTable VA(0x803D48A0)
 #define kEvent VA(0x803D2D40)
-#define kSceneMainGame VA(0x8021DB68)
-#define kSceneOpening VA(0x8021DBD8)
 #define kOpeningNext VA(0x804CFFAC)  // scene id the opening hands over to
-constexpr u32 kSceneIdMainGame = 2;
+constexpr u32 kSceneMainGame = 2, kSceneOpening = 4;
+constexpr u32 kSceneCredits = 5, kSceneEnding = 6, kSceneMovie = 7;
 constexpr u32 kStateAnyKey = 3, kStateWait = 4, kStateChoice = 7;
 // A skip gives up when the script has not moved for this many frames outside a
 // <WAIT>: it is waiting for something only the player can do.
@@ -90,7 +89,7 @@ const double sSpeed = [] {
 }();
 
 // Both releases: the European scene/event state has the same layout (addresses via VA()).
-bool enabled() { return sForceOn || port::settings().enhancements.skipCutscenes; }
+bool enabled() { return sForceOn || online::enabled() || port::settings().enhancements.skipCutscenes; }
 
 struct Status {
     u32 scene = 0;
@@ -118,7 +117,7 @@ u32 luigi() {
 
 Status sample() {
     Status s;
-    s.scene = rd32(kCurScene);
+    s.scene = rd32(kCurSceneId);
     if (s.scene == kSceneOpening) s.openingNext = rd32(kOpeningNext);
     if (s.scene != kSceneMainGame) return s;
     s.cursor = rd32(kEvent + 0x0C);
@@ -131,19 +130,24 @@ Status sample() {
     return s;
 }
 
-// Cutscene: the opening, or an event that has taken control away from the player.
+bool cinematicScene(const Status& s) {
+    // START already exits the title's attract demo.
+    if (s.scene == kSceneOpening) return s.openingNext == kSceneMainGame;
+    return s.scene == kSceneCredits || s.scene == kSceneEnding || s.scene == kSceneMovie;
+}
+
 bool cutscene(const Status& s) {
-    // The title screen plays the opening as its attract demo, where START already
-    // returns to the title; only the opening of a new game is skipped.
-    if (s.scene == kSceneOpening) return s.openingNext == kSceneIdMainGame;
-    return s.scene == kSceneMainGame && s.event && (s.menuOff || s.luigiStopped);
+    if (s.scene != kSceneMainGame) return cinematicScene(s);
+    if (s.event) return s.menuOff || s.luigiStopped;
+    // Native camera sequences can hide the HUD and stop Luigi without a script.
+    return !s.modeRequest && s.menuOff && s.luigiStopped;
 }
 // The player has to answer: a choice menu or the save screen.
 bool needsPlayer(const Status& s) { return s.state == kStateChoice || s.modeRequest == kModeSave; }
 
 enum class Mode { Off, Skipping, Suspended };
 Mode sMode = Mode::Off;
-bool sOpeningSkip = false;  // the skip started in the opening scene
+bool sSceneSkip = false;
 int sFreeFrames = 0;        // consecutive frames the player had control during a skip
 u32 sStallFrames = 0;       // frames the script has not advanced during a skip
 bool sGaveUp = false;       // this event's skip was abandoned (until the event ends)
@@ -225,7 +229,7 @@ void update() {
         if (sSnapshotFrame == sFrame || (sTracePos && sFrame % 30 == 0)) logSnapshot();
     }
     const bool on = enabled();
-    if (!s.event) sGaveUp = false;
+    if (!cutscene(s)) sGaveUp = false;
     const bool isCutscene = on && cutscene(s) && !sGaveUp;
     const Mode before = sMode;
 
@@ -242,7 +246,7 @@ void update() {
     case Mode::Off:
         if (isCutscene && sStartLatched && !needsPlayer(s)) {
             sMode = Mode::Skipping;
-            sOpeningSkip = s.scene == kSceneOpening;
+            sSceneSkip = cinematicScene(s);
             sFreeFrames = 0;
             sStallFrames = 0;
         }
@@ -251,16 +255,15 @@ void update() {
     case Mode::Suspended:
         if (!on) {
             sMode = Mode::Off;
-        } else if (sOpeningSkip) {
-            // One skip covers the opening scene; the mansion's first event is its own cutscene.
-            if (s.scene != kSceneOpening) sMode = Mode::Off;
-        } else if (s.scene != kSceneMainGame || !s.event) {
+        } else if (sSceneSkip) {
+            if (!cinematicScene(s)) sMode = Mode::Off;
+        } else if (s.scene != kSceneMainGame) {
             sMode = Mode::Off;
         } else {
             // Luigi may be freed for a moment between two parts of one script; only
             // give up once the player has had control for a few frames.
             sFreeFrames = cutscene(s) ? 0 : sFreeFrames + 1;
-            const bool still = s.cursor == sStatus.cursor && s.state == sStatus.state && s.state != kStateWait;
+            const bool still = s.event && s.cursor == sStatus.cursor && s.state == sStatus.state && s.state != kStateWait;
             sStallFrames = still && sMode == Mode::Skipping ? sStallFrames + 1 : 0;
             if (sFreeFrames >= 3) {
                 sMode = Mode::Off;
@@ -277,13 +280,13 @@ void update() {
     if (before == Mode::Off && sMode != Mode::Off) {
         sSkipStartFrame = sFrame;
         sSkipStartTime = clock::now();
-        log("[skip] skipping %s", sOpeningSkip ? "the opening" : "an event");
+        log("[skip] skipping %s", s.scene == kSceneOpening ? "the opening" : sSceneSkip ? "a cinematic scene" : "an in-game sequence");
     } else if (before != Mode::Off && sMode == Mode::Off) {
         log("[skip] done: %u frames in %.2f s", sFrame - sSkipStartFrame,
             std::chrono::duration<float>(clock::now() - sSkipStartTime).count());
     }
     sStartLatched = false;
-    sMaskStart = isCutscene && sMode != Mode::Suspended;
+    sMaskStart = isCutscene && !needsPlayer(s) && sMode != Mode::Suspended;
 
     if (sLog && (!(s == sStatus) || sMode != before)) logStatus(s);
     sStatus = s;
@@ -323,6 +326,9 @@ void filterPad(PADStatus* pads, int count) {
     const bool start = p.err == PAD_ERR_NONE && (p.button & PAD_BUTTON_START);
     if (start && !sStartHeld) sStartLatched = true;
     sStartHeld = start;
+    // The movie player already handles START and finishes through its own
+    // audio/video shutdown, which depends on time outside the game loop.
+    if (sStatus.scene == kSceneMovie) return;
     if (sMaskStart) p.button &= ~PAD_BUTTON_START;
     if (sMode != Mode::Skipping) return;
     // While skipping, the player's input is ignored and message windows are
@@ -330,7 +336,7 @@ void filterPad(PADStatus* pads, int count) {
     // Controller 1 reads as connected, so this also works with no pad plugged in.
     p = PADStatus{};
     p.err = PAD_ERR_NONE;
-    if (!sOpeningSkip && sStatus.state == kStateAnyKey && (sFrame & 4)) p.button = PAD_BUTTON_A;
+    if (!sSceneSkip && sStatus.event && sStatus.state == kStateAnyKey && (sFrame & 4)) p.button = PAD_BUTTON_A;
 }
 
 double retraceSpeed() { return sFast.load(std::memory_order_relaxed) ? sSpeed : 1.0; }
@@ -371,7 +377,9 @@ void drawOverlay() {
         text(">> Fast-forward", ImVec2(size.x - 16 * scale, 12 * scale), ImVec2(1, 0), IM_COL32(255, 255, 255, 230),
              20 * scale);
     }
-    // No "Press START to skip" prompt: the option is described in the F1 menu instead.
+    if (sSkippable.load())
+        text("START  Skip", ImVec2(size.x - 24 * scale, size.y - 20 * scale), ImVec2(1, 1),
+             IM_COL32(220, 220, 220, 255), 20 * scale);
 }
 
 }  // namespace recomp::skip

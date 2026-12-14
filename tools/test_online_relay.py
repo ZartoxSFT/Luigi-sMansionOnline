@@ -6,7 +6,7 @@ import unittest
 from online_relay import (
     BEAM, BODY, BOSSES, CANDLE, CAPTURED, ARENA_ATTACK, Checkpoint, COOPERATIVE_PULL, DECOR, DORMANT, ELEMENT, GHOST, GHOST_UPDATE,
     KEYS, MAJOR, OWNER, REWARD, ROOM, SUCTION, TREASURE, VOICE,
-    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, restored_captures, room_reply, treasure_reply,
+    action_reply, boss_reply, decor_reply, ghost_reply, key_reply, pause_fights, restored_captures, room_reply, treasure_reply,
 )
 
 
@@ -160,6 +160,17 @@ class CombatReplicationTest(unittest.TestCase):
         self.assertEqual(self.send(self.a, 4, 13, BODY | (100 << 8), 426)[6:9],
                          (13, BODY | (100 << 8) | OWNER, 426))
         self.assertEqual(self.send(self.b, 4, 0, OWNER)[6:9], (13, BODY | (100 << 8), 426))
+
+    def test_short_reconnect_retains_health_and_position_without_old_suction(self):
+        self.send(self.a, 1, 13, BODY | SUCTION, 420)
+        self.send(self.a, 1, 100, MAJOR, 100, row=0x9382)
+        self.send(self.a, 1, 0, CAPTURED, 105, row=0x9383)
+        pause_fights(self.ledger)
+        self.assertNotIn((0, 2, 42, 11, 0x9382), self.ledger)
+        self.assertEqual(self.send(self.b, 2, 0, OWNER, row=0x9383)[7], CAPTURED)
+        self.assertEqual(self.send(self.b, 2, 20, BODY, 600)[6:9], (13, BODY, 420))
+        self.assertEqual(self.send(self.b, 3, 13, BODY, 420)[6:9],
+                         (13, BODY | OWNER, 420))
 
     def test_major_hp_is_shared_only_in_matching_phase(self):
         phase_one, phase_two = 1 << 16, 2 << 16

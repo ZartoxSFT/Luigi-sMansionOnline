@@ -154,6 +154,7 @@ class GhostState:
     captor: tuple | None = None
     reports: dict = field(default_factory=dict)
     suction_until: float = 0.0
+    resume_snapshot: bool = False
 
 
 def ghost_reply(ledger, address, data, peers):
@@ -201,6 +202,11 @@ def ghost_reply(ledger, address, data, peers):
     if bool(ghost.combat & MAJOR) != major:
         return
     now = time.monotonic()
+    if ghost.resume_snapshot and not captured and not dormant:
+        # Seed the first returning actor with the retained position and HP.
+        # Its next native frame can take ownership from that position.
+        ghost.resume_snapshot = False
+        return GHOST.pack(GHOST_REPLY, seq, *placement, ghost.hp, ghost.combat, *ghost.position)
     if dormant and not ghost.captured:
         if address == ghost.owner:
             previous = ghost.reports.get(address)
@@ -316,6 +322,20 @@ def restored_captures(checkpoint):
     return captures
 
 
+def pause_fights(ledger):
+    for key, ghost in list(ledger.items()):
+        if ghost.captured:
+            continue
+        if not ghost.hp or ghost.combat & (MAJOR | DORMANT):
+            del ledger[key]
+            continue
+        ghost.owner = None
+        ghost.reports.clear()
+        ghost.suction_until = 0.0
+        ghost.combat &= BODY | 0xff00
+        ghost.resume_snapshot = True
+
+
 def restored_decor(checkpoint):
     return {key: {(row, kind): 0xffffffff for row, kind in entries}
             for key, entries in checkpoint.restore("decor").items()}
@@ -330,6 +350,7 @@ def serve(server, checkpoint, ghost_count=1):
     decor = restored_decor(checkpoint)
     decor_epoch = time.monotonic_ns() & 0xffffffff or 1
     mismatch_reported = False
+    empty_since = None
     treasure_accounts = {}
     treasure_identities = {}
     treasure_epoch = divmod(time.time_ns(), 1 << 32)
@@ -339,7 +360,7 @@ def serve(server, checkpoint, ghost_count=1):
             server.sendto(b"LMC1" + data[4:] + bytes([ghost_count]), address)
             continue
         now = time.monotonic()
-        had_peers = bool(peers)
+        last_arrival = max((arrival for arrival, _ in peers.values()), default=None)
         for peer, (arrival, _) in list(peers.items()):
             if now - arrival >= 5:
                 del peers[peer]
@@ -347,19 +368,19 @@ def serve(server, checkpoint, ghost_count=1):
                 print(f"Joueur parti : {peer[0]}:{peer[1]}", flush=True)
         if len(peers) < 2:
             mismatch_reported = False
-        if had_peers and not peers:
+        if last_arrival is not None and not peers:
+            empty_since = last_arrival + 5
+            pause_fights(ledger)
+        if empty_since is not None and now - empty_since >= 60:
+            empty_since = None
             decor = restored_decor(checkpoint)
             decor_epoch = (decor_epoch + 1) & 0xffffffff or 1
+            ledger.clear()
+            ledger.update(restored_captures(checkpoint))
             if checkpoint.db is None:
-                ledger.clear()
                 rooms.clear()
                 keys.clear()
                 bosses.clear()
-            else:
-                # A session saves durable results. An abandoned fight starts
-                # again from its native state when both players return.
-                ledger.clear()
-                ledger.update(restored_captures(checkpoint))
         if len(data) == DECOR.size:
             if address in peers:
                 pose = peers[address][1]
@@ -453,6 +474,7 @@ def serve(server, checkpoint, ghost_count=1):
             name = "".join(ch for ch in name if ch.isprintable()) or "Luigi"
             print(f"{name} ({address[0]}:{address[1]}) : carte {state[2]}, piece {state[3]}", flush=True)
         peers[address] = now, state
+        empty_since = None
         for other, (arrival, remote) in peers.items():
             if other == address or now - arrival >= 0.5:
                 continue
