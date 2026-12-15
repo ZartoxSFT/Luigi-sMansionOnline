@@ -8,6 +8,7 @@
 //   poltergust  Poltergust 3000 + Game Boy Horror: Luigi flags +0x792 |= 4|8, the same bits
 //               the <WEAPON> event command sets (Luigi message handler at 0x800B0040). The
 //               player record mirrors them every frame (+0x55 = flag 8 -> GBH HUD shown).
+//   keys        all mansion door keys on PAL, using the loaded door table.
 //   fire|water|ice  poltergust + that element (Luigi +0x1184 = 2/3/4), meter kept full
 //               (Luigi +0x1188 = 100.0; the record's +0x52 meter level is derived from it).
 #include "recomp/hle.h"
@@ -32,6 +33,7 @@ constexpr u32 kLuigiElemAmount = 0x1188; // f32 0..100 (meter level = amount / 1
 
 struct State {
     bool poltergust = false;
+    bool keys = false;
     int element = -1;
 };
 
@@ -45,6 +47,7 @@ State parse() {
         const size_t e = spec.find('+', p);
         const std::string name = spec.substr(p, e == std::string::npos ? std::string::npos : e - p);
         if (name == "poltergust") s.poltergust = true;
+        else if (name == "keys") s.keys = true;
         else if (name == "fire") s.poltergust = true, s.element = 2;
         else if (name == "water") s.poltergust = true, s.element = 3;
         else if (name == "ice") s.poltergust = true, s.element = 4;
@@ -143,8 +146,32 @@ void testStateFrame(Ctx& c) {
 // fn_8005B660, garbage display-list and audio callback pointers: hangs and crashes).
 void testStateLuigi(u32 l) {
     static const State s = parse();
-    if (!s.poltergust && s.element < 0) return;
+    if (!s.poltergust && !s.keys && s.element < 0) return;
     if (l < 0x80000000u || l >= 0x81800000u) return;
+    static bool sGrantedKeys = false;
+    if (s.keys && !sGrantedKeys && ver::pal() && rd32(VA(0x804D80C8)) == 2) {
+        const u32 manager = rd32(l + 0x7f4);
+        const u32 doorCount = rd16(0x804c58e0);
+        if (manager >= 0x80000000 && manager < 0x81800000 && doorCount && doorCount <= 256) {
+            const u32 inventory = rd32(manager + 4);
+            if (inventory >= 0x80000000 && inventory <= 0x817fffe0) {
+                unsigned granted = 0;
+                for (u32 key = 0; key < 256; ++key) {
+                    const u32 pair = 0x80391b10 + 2 * key;
+                    const u8 first = rd8(pair), second = rd8(pair + 1);
+                    if (first == 0xff || first >= doorCount ||
+                        (second != 0xff && (second >= doorCount || first == second))) continue;
+                    const u32 byte = inventory + key / 8;
+                    wr8(byte, rd8(byte) | (1u << (key % 8)));
+                    ++granted;
+                }
+                if (granted) {
+                    sGrantedKeys = true;
+                    log("[test] mansion keys available: %u", granted);
+                }
+            }
+        }
+    }
     static bool sLogged = false;
     if (s.poltergust) wr16(l + kLuigiFlags, rd16(l + kLuigiFlags) | 0xC);
     if (s.element >= 0) {
